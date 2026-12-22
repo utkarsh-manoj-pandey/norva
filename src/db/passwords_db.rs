@@ -26,7 +26,6 @@ pub struct PasswordEntry {
 #[derive(Clone)]
 pub struct PasswordsDatabase {
     conn: Arc<Mutex<Connection>>,
-    secure_mode: bool,
 }
 
 impl PasswordsDatabase {
@@ -43,8 +42,9 @@ impl PasswordsDatabase {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA cache_size = -2000;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA secure_delete = ON;",
         )?;
 
         conn.execute(
@@ -62,14 +62,56 @@ impl PasswordsDatabase {
         )?;
 
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS vault_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                salt BLOB NOT NULL,
+                verifier TEXT NOT NULL
+            );",
+            [],
+        )?;
+
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_credentials_domain ON credentials(domain);",
             [],
         )?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            secure_mode,
         })
+    }
+
+    /// Salt and verifier of the master password, if one has been set.
+    pub fn vault_meta(&self) -> Option<(Vec<u8>, String)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT salt, verifier FROM vault_meta WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok()
+    }
+
+    /// Stores the vault header and re-writes older plaintext rows in one
+    /// transaction, then scrubs the plaintext from free pages and the WAL.
+    pub fn init_vault(
+        &self,
+        salt: &[u8],
+        verifier: &str,
+        sealed_rows: &[(i64, String, Option<String>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO vault_meta (id, salt, verifier) VALUES (1, ?1, ?2)",
+            params![salt, verifier],
+        )?;
+        for (id, password, notes) in sealed_rows {
+            tx.execute(
+                "UPDATE credentials SET password = ?1, notes = ?2 WHERE id = ?3",
+                params![password, notes, id],
+            )?;
+        }
+        tx.commit()?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     /// Saves or updates a credential.

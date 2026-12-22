@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=NORVA
+GenericName=Web Browser
+Comment=Private, lightweight web browser
+Exec=norva %u
+Icon=norva
+Terminal=false
+StartupNotify=true
+StartupWMClass=norva
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Actions=private;
+
+[Desktop Action private]
+Name=New secure session
+Exec=norva --secure

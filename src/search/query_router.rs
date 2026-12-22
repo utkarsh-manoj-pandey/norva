@@ -67,7 +67,7 @@ impl QueryRouter {
     /// I have written this routing logic to inspect prefixes, bang hotkeys, and domain syntax:
     /// 1. If it starts with `norva://`, route to the internal page.
     /// 2. If it starts with a bang (e.g. `!ahmia`, `!g`, `!b`, `!ddg`, `!y`, `!gh`, `!w`), route to that engine.
-    /// 3. If it looks like a valid URL, domain, or IP address, prepend `https://` if missing and navigate.
+    /// 3. If it looks like a URL, domain, or IP address, add a scheme if missing and navigate.
     /// 4. Otherwise, execute a search using the user's default configured search engine.
     pub fn resolve(&self, input: &str) -> ResolvedTarget {
         let trimmed = input.trim();
@@ -110,12 +110,7 @@ impl QueryRouter {
         }
 
         // 3. Check if input is a valid URL or host
-        if is_probable_url(trimmed) {
-            let url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("ftp://") {
-                trimmed.to_string()
-            } else {
-                format!("https://{}", trimmed)
-            };
+        if let Some(url) = as_url(trimmed) {
             return ResolvedTarget::DirectUrl(url);
         }
 
@@ -131,64 +126,64 @@ impl QueryRouter {
     }
 }
 
-/// Determines whether an input string is a domain name, IP, or URL rather than a search phrase.
+/// Turns input that names an address into a URL; `None` means "search for it".
 ///
-/// I have written this heuristic detector to examine dot patterns, TLD presence, localhost,
-/// and IP syntax so that entering "rust-lang.org" navigates directly, while entering
-/// "what is rust" triggers a privacy-preserving web search.
-fn is_probable_url(input: &str) -> bool {
-    if input.starts_with("http://") || input.starts_with("https://") {
-        return true;
+/// Anything that looks local must never fall through to a search engine, which
+/// would send the address of a private service to a third party.
+fn as_url(input: &str) -> Option<String> {
+    let lowered = input.to_ascii_lowercase();
+    if lowered == "about:blank" {
+        return Some(lowered);
+    }
+    if ["http://", "https://", "ftp://", "file://"].iter().any(|s| lowered.starts_with(s)) {
+        return Some(input.to_string());
+    }
+    if input.contains(char::is_whitespace) {
+        return None;
     }
 
-    if input.contains(' ') {
-        return false;
+    let end = input.find(['/', '?', '#']).unwrap_or(input.len());
+    let (authority, rest) = input.split_at(end);
+    // `name@host` is an email address far more often than a login URL.
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rfind(':') {
+        Some(at) if !authority[at..].contains(']') => (&authority[..at], Some(&authority[at + 1..])),
+        _ => (authority, None),
+    };
+    if port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return None;
     }
 
-    if input.starts_with("localhost:") || input == "localhost" {
-        return true;
-    }
+    let ipv6 = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+    let ipv4 = host.parse::<std::net::Ipv4Addr>().is_ok() && host.split('.').count() == 4;
+    let labels: Vec<&str> = host.split('.').collect();
+    let well_formed = !host.is_empty()
+        && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
 
-    // IPv4 address check (e.g. 127.0.0.1 or 192.168.1.1)
-    let parts: Vec<&str> = input.split('.').collect();
-    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
-        return true;
-    }
+    const COMMON_TLDS: &[&str] = &[
+        "com", "org", "net", "io", "dev", "ai", "app", "edu", "gov", "co", "in", "uk", "de", "fr", "jp",
+        "cn", "ru", "fi", "ca", "me", "xyz", "info", "onion", "tech", "cloud", "rs", "site", "online",
+        "live", "local", "lan", "internal", "test",
+    ];
+    let tld = labels.last().copied().unwrap_or("").to_lowercase();
+    let domain = well_formed
+        && labels.len() > 1
+        && (COMMON_TLDS.contains(&tld.as_str())
+            // With a port or path, any alphabetic suffix reads as an address.
+            || (tld.len() > 1 && tld.chars().all(char::is_alphabetic) && (port.is_some() || rest.starts_with('/'))));
+    let localhost = host.eq_ignore_ascii_case("localhost");
+    // Intranet names such as `printer:631/jobs` or `router:8080`.
+    let intranet = well_formed && labels.len() == 1 && port.is_some() && host.chars().any(char::is_alphabetic)
+        && rest.starts_with('/');
 
-    // Check for common TLDs or domain syntax (e.g., example.com, sub.domain.org)
-    if input.contains('.') {
-        let domain_part = input.split('/').next().unwrap_or("");
-        let domain_no_port = domain_part.split(':').next().unwrap_or("");
-        if let Some(tld) = domain_no_port.rsplit('.').next() {
-            let common_tlds = [
-                "com", "org", "net", "io", "dev", "ai", "app", "edu", "gov", "co",
-                "in", "uk", "de", "fr", "jp", "cn", "ru", "fi", "ca", "me", "xyz",
-                "info", "onion", "tech", "cloud", "rs", "site", "online", "live"
-            ];
-            if common_tlds.contains(&tld.to_lowercase().as_str()) {
-                return true;
-            }
-        }
+    if !(ipv6 || ipv4 || domain || localhost || intranet) {
+        return None;
     }
-
-    false
-}
-
-/// Simple percent encoder for query parameters.
-fn urlencoding_simple(input: &str) -> String {
-    let mut encoded = String::new();
-    for byte in input.bytes() {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            b' ' => {
-                encoded.push('+');
-            }
-            _ => {
-                encoded.push_str(&format!("%{:02X}", byte));
-            }
-        }
-    }
-    encoded
+    let local = ipv6 && host == "[::1]" || localhost || intranet || crate::util::is_local_host(host);
+    Some(format!("{}://{input}", if local { "http" } else { "https" }))
 }

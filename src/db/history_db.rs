@@ -39,7 +39,7 @@ pub struct HistoryStats {
 /// Dedicated History Database Manager.
 ///
 /// I have upgraded this dedicated database manager to use fine-tuned SQLite PRAGMAs
-/// including WAL mode, memory temp store, 64MB cache size, and busy timeout handlers.
+/// including WAL mode, memory temp store, and busy timeout handlers.
 /// I wrote this architecture because keeping user navigation history strictly separated
 /// in `history.db` guarantees that wiping history never locks or corrupts bookmarks,
 /// search engines, or shield databases.
@@ -65,14 +65,14 @@ impl HistoryDatabase {
         };
 
         // I have added these performance PRAGMAs because SQLite's default journal mode
-        // introduces disk latency on every page navigation. WAL mode + 64MB cache ensures
+        // introduces disk latency on every page navigation. WAL mode ensures
         // visits are committed asynchronously without ever freezing the UI thread.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -64000;
+             PRAGMA cache_size = -2000;
              PRAGMA busy_timeout = 5000;"
         )?;
 
@@ -154,6 +154,24 @@ impl HistoryDatabase {
         }
 
         Ok(())
+    }
+
+    /// Sets the title once the page reports it.
+    pub fn update_title(&self, url: &str, title: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE history SET title = ?1 WHERE url = ?2", params![title, url])?;
+        Ok(())
+    }
+
+    /// Most visited pages, for the start page: `(url, title)`.
+    pub fn top_sites(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT url, title FROM history WHERE search_query IS NULL
+             ORDER BY visit_count DESC, visit_time DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
     }
 
     /// Retrieves the most recent history records up to the specified limit.

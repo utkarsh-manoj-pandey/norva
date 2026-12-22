@@ -22,11 +22,22 @@ pub struct BookmarkEntry {
     pub visit_count: i64,
 }
 
+/// Links a new profile starts with: `(url, title, folder in older versions)`.
+const STARTERS: [(&str, &str, &str); 8] = [
+    ("https://duckduckgo.com", "DuckDuckGo", "Search"),
+    ("https://github.com", "GitHub", "Development"),
+    ("https://www.wikipedia.org", "Wikipedia", "Reference"),
+    ("https://www.rust-lang.org", "Rust Lang", "Development"),
+    ("https://news.ycombinator.com", "Hacker News", "Tech"),
+    ("https://www.torproject.org", "Tor Project", "Privacy"),
+    ("https://www.eff.org", "EFF Privacy", "Privacy"),
+    ("https://search.brave.com", "Brave Search", "Search"),
+];
+
 /// Dedicated Bookmarks Database Manager.
 #[derive(Clone)]
 pub struct BookmarksDatabase {
     conn: Arc<Mutex<Connection>>,
-    secure_mode: bool,
 }
 
 impl BookmarksDatabase {
@@ -43,7 +54,7 @@ impl BookmarksDatabase {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -32000;
+             PRAGMA cache_size = -2000;
              PRAGMA busy_timeout = 5000;",
         )?;
 
@@ -67,7 +78,6 @@ impl BookmarksDatabase {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
-            secure_mode,
         };
 
         db.seed_defaults_if_empty()?;
@@ -82,25 +92,26 @@ impl BookmarksDatabase {
 
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM bookmarks", [], |row| row.get(0))?;
         if count == 0 {
-            let defaults = [
-                ("https://duckduckgo.com", "DuckDuckGo", "", "Search"),
-                ("https://github.com", "GitHub", "", "Development"),
-                ("https://www.wikipedia.org", "Wikipedia", "", "Reference"),
-                ("https://www.rust-lang.org", "Rust Lang", "", "Development"),
-                ("https://news.ycombinator.com", "Hacker News", "", "Tech"),
-                ("https://www.torproject.org", "Tor Project", "", "Privacy"),
-                ("https://www.eff.org", "EFF Privacy", "", "Privacy"),
-                ("https://search.brave.com", "Brave Search", "", "Search"),
-            ];
-
             let now = Utc::now().to_rfc3339();
-            for (url, title, icon, folder) in defaults {
+            for (url, title, _) in STARTERS {
                 let _ = conn.execute(
                     "INSERT OR IGNORE INTO bookmarks (url, title, icon, folder, created_at, visit_count)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0);",
-                    params![url, title, icon, folder, now],
+                     VALUES (?1, ?2, '', 'Bookmarks', ?3, 0);",
+                    params![url, title, now],
                 );
             }
+        }
+        // Folders are now shown as folders, which would hide the starter links
+        // of earlier versions. Move untouched ones onto the bar, once.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 1 {
+            for (url, _, folder) in STARTERS {
+                conn.execute(
+                    "UPDATE bookmarks SET folder = 'Bookmarks' WHERE url = ?1 AND folder = ?2",
+                    params![url, folder],
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 1;")?;
         }
         Ok(())
     }

@@ -113,7 +113,7 @@ impl ShieldsDatabase {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -64000;
+             PRAGMA cache_size = -2000;
              PRAGMA busy_timeout = 5000;"
         )?;
 
@@ -290,6 +290,16 @@ impl ShieldsDatabase {
         }
 
         Ok(events)
+    }
+
+    /// Deletes the block log, which names sites that were visited.
+    pub fn clear_events(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM blocked_events;", [])?;
+        for counter in [&self.cached_ads, &self.cached_trackers, &self.cached_fingerprinters, &self.cached_params] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Sets or updates a custom domain whitelist / blacklist rule.

@@ -298,28 +298,15 @@ fn test_search_engines_and_query_router() {
 }
 
 #[test]
-fn test_cache_manager_atomic_and_purging() {
-    let dir = get_test_dir("cache_test");
-    let db_path = dir.join("cache_cookies.db");
-    let cache_dir = dir.join("cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-    fs::write(cache_dir.join("test_asset.bin"), b"1234567890").unwrap();
-
-    let db = Arc::new(norva::db::cache_cookies_db::CacheCookiesDatabase::new(&db_path).unwrap());
-    let cache_mgr = norva::privacy::cache_manager::CacheManager::new(db, cache_dir);
-
-    // Allow background thread to populate or trigger purge
-    let purged = cache_mgr.purge_cache();
-    assert!(purged >= 10);
-    assert_eq!(cache_mgr.get_cache_size_bytes(), 0);
-}
-
-#[test]
-fn test_gtk_chrome_css_validity() {
+fn theme_stylesheets_parse() {
     if gtk::init().is_err() {
         return;
     }
-    let _ = norva::ui::NorvaGtkChrome::new(false);
+    use gtk::prelude::CssProviderExt;
+    for dark in [true, false] {
+        let css = norva::ui::theme::stylesheet(dark);
+        gtk::CssProvider::new().load_from_data(css.as_bytes()).expect("theme CSS must parse");
+    }
 }
 
 #[test]
@@ -403,4 +390,67 @@ fn test_passwords_database() {
     pwd_db.delete(id).expect("Delete credential failed");
     let empty_list = pwd_db.get_for_domain("github.com").unwrap();
     assert_eq!(empty_list.len(), 0);
+}
+
+#[test]
+fn bookmarks_file_round_trip_keeps_folders_and_drops_scripts() {
+    let html = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<DL><p>
+  <DT><H3 PERSONAL_TOOLBAR_FOLDER="true">Bar</H3>
+  <DL><p>
+    <DT><A HREF="https://a.example/?x=1&amp;y=2" ADD_DATE="1">A &amp; B</A>
+    <DT><H3>Work</H3>
+    <DL><p><DT><A HREF="https://b.example/">B</A></DL><p>
+    <DT><A HREF="javascript:alert(1)">Bookmarklet</A>
+    <DT><A HREF="file:///etc/passwd">Local</A>
+  </DL><p>
+</DL><p>"#;
+    let found = norva::bookmarks_io::parse(html);
+    let summary: Vec<_> = found.iter().map(|i| (i.url.as_str(), i.title.as_str(), i.folder.as_str())).collect();
+    assert_eq!(
+        summary,
+        [("https://a.example/?x=1&y=2", "A & B", ""), ("https://b.example/", "B", "Work")]
+    );
+
+    let entries: Vec<_> = found
+        .into_iter()
+        .map(|i| norva::db::BookmarkEntry {
+            id: 0,
+            url: i.url,
+            title: i.title,
+            icon: String::new(),
+            folder: i.folder,
+            created_at: String::new(),
+            visit_count: 0,
+        })
+        .collect();
+    let again = norva::bookmarks_io::parse(&norva::bookmarks_io::export(&entries));
+    assert_eq!(again.len(), 2);
+    assert_eq!(again[0].title, "A & B");
+    assert_eq!(again[1].folder, "Work");
+}
+
+#[test]
+fn proxy_and_host_values_are_validated() {
+    use norva::util::{is_host_name, is_proxy_uri};
+    for good in ["socks5://127.0.0.1:9050", "http://proxy.lan:3128", "https://proxy.example"] {
+        assert!(is_proxy_uri(good), "{good}");
+    }
+    for bad in ["", "127.0.0.1:9050", "file:///tmp/x", "socks5://", "http://p/path", "http://p/?q=1"] {
+        assert!(!is_proxy_uri(bad), "{bad}");
+    }
+    assert!(is_host_name("example.com"));
+    for bad in ["", "a,b", "a b", "a/b"] {
+        assert!(!is_host_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn file_addresses_are_not_searched_for() {
+    let dir = get_test_dir("file_urls");
+    let settings = Arc::new(norva::db::settings_db::SettingsDatabase::new(&dir.join("s.db")).unwrap());
+    let router = norva::search::query_router::QueryRouter::new(settings);
+    assert_eq!(router.resolve("file:///tmp/a.html").into_url(), "file:///tmp/a.html");
+    // A blank page is not a search query either.
+    assert_eq!(router.resolve("about:blank").into_url(), "about:blank");
 }

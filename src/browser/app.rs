@@ -1,871 +1,761 @@
 // ============================================================================
 // NORVA: Native Open-source Rust-based Virtual Access
 // File: src/browser/app.rs
-// Description: Main browser lifecycle controller, window constructor & WebKit orchestrator.
+// Description: Process-wide state: WebKit contexts, content filters,
+//              downloads, session and window lifecycle.
 // ============================================================================
 
-use std::borrow::Cow;
-use std::thread;
-use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
-};
-use wry::{
-    http::{header, Response},
-    WebContext, WebViewBuilder,
-};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 
-use crate::browser::ipc::{IpcDispatcher, NorvaUserEvent};
-use crate::browser::state::BrowserState;
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use webkit2gtk::SettingsExt as _;
+use webkit2gtk::*;
+
+use super::scripts;
+use super::window::Window;
 use crate::config::NorvaConfig;
 use crate::db::DatabaseManager;
-use crate::privacy::{AdBlockEngine, CacheManager, CookieManager, FilterAction, PermissionsManager};
-use crate::search::{QueryRouter, SearchEngine};
-use crate::ui::{
-    render_bookmarks_page, render_cookies_page, render_downloads_page, render_history_page,
-    render_newtab_page, render_passwords_page, render_permissions_page, render_settings_page,
-    render_shields_page,
-};
+use crate::privacy::{AdBlockEngine, PermissionsManager, adblocker, filters};
+use crate::search::QueryRouter;
+use crate::ui::{icons, pages, theme};
+use crate::util;
+use crate::vault::Vault;
 
-/// Master application runtime for the NORVA Browser.
-///
-/// I have upgraded this runtime controller to eliminate browser freezes and latency:
-/// 1. Navigation callbacks now run with zero-allocation subdomain adblocking.
-/// 2. History visit logging is offloaded to background threads so page transitions never hitch.
-/// 3. In-memory atomic counters serve shield telemetry instantly to internal UI views.
-/// 4. Disk cache sizes are calculated asynchronously without blocking the GUI event loop.
+pub const HOME: &str = "norva://newtab";
+pub const APP_ID: &str = "org.norva.Browser";
+
+/// `(url, title, pinned)`.
+type SavedTab = (String, String, bool);
+
+fn restorable(url: &str) -> bool {
+    util::is_web_url(url) || url.starts_with("norva://") || url.starts_with("file://")
+}
+
+/// Asks before reopening tabs, in case one of them caused the crash.
+fn offer_restore(window: &Rc<Window>, session: &str) {
+    let tabs: Vec<SavedTab> = serde_json::from_str(session).unwrap_or_default();
+    let tabs: Vec<SavedTab> = tabs.into_iter().filter(|(url, _, pinned)| !pinned && restorable(url)).collect();
+    let Some(tab) = window.active_tab() else { return };
+    if tabs.is_empty() {
+        return;
+    }
+    let weak = Rc::downgrade(window);
+    let noun = if tabs.len() == 1 { "tab" } else { "tabs" };
+    let text = format!("NORVA didn't shut down cleanly. Restore {} {noun}?", tabs.len());
+    tab.ask(&text, &["No", "Restore"], None, true, move |choice, _| {
+        if choice == Some(1)
+            && let Some(window) = weak.upgrade()
+        {
+            for (url, title, _) in &tabs {
+                window.open_lazy_tab(url, title, false);
+            }
+        }
+    });
+}
+
+/// The browser process.
 pub struct NorvaBrowser {
     config: NorvaConfig,
     initial_url: Option<String>,
 }
 
 impl NorvaBrowser {
-    /// Constructs a new NORVA browser instance with the given configuration and optional initial URL.
     pub fn new(config: NorvaConfig, initial_url: Option<String>) -> Self {
-        Self {
-            config,
-            initial_url,
-        }
+        Self { config, initial_url }
     }
 
-    /// Launches the browser window and enters the Tao event loop.
-    ///
-    /// I have written this execution pipeline to carefully sequence each subsystem:
-    /// 1. Initialize all 5 SQLite databases with WAL mode and strict permissions.
-    /// 2. Initialize the Adblock and Anti-tracking engine with pre-compiled surveillance blocklists.
-    /// 3. Initialize hardware permissions arbiter for Internal/External Cameras, Microphones, and GPS.
-    /// 4. Register the custom `norva://` protocol to serve lightning-fast internal UI pages directly from memory.
-    /// 5. Hook the navigation handler to pre-emptively block tracker sockets and strip tracking URL parameters.
+    /// Initializes GTK and storage, then runs until the last window closes.
     pub fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let is_secure = self.config.secure_mode;
+        glib::set_prgname(Some("norva"));
+        gtk::init()?;
+        // Some displays report no DPI, which WebKit turns into a broken viewport.
+        if let Some(screen) = gtk::gdk::Screen::default()
+            && screen.resolution() <= 0.0
+        {
+            screen.set_resolution(96.0);
+        }
 
-        // 1. Initialize Multi-Database Architecture (5 separate SQLite databases)
-        let db = DatabaseManager::init(&self.config)?;
+        let secure = self.config.secure_mode;
+        let filter_dir = self.config.filter_dir.clone();
 
-        // 2. Initialize Privacy Subsystems
-        let adblock = AdBlockEngine::new(db.shields.clone());
-        let permissions_mgr = PermissionsManager::new(db.permissions.clone());
-        let _cookie_mgr = CookieManager::new(db.cache_cookies.clone());
-        let cache_mgr = CacheManager::new(db.cache_cookies.clone(), self.config.web_cache_dir.clone());
-        let query_router = QueryRouter::new(db.settings.clone());
-        let state = BrowserState::new(is_secure);
-
-        // 3. Initialize Tao Event Loop with Custom User Event Support
-        let mut event_loop_builder = EventLoopBuilder::<NorvaUserEvent>::with_user_event();
-        let event_loop = event_loop_builder.build();
-        let proxy = event_loop.create_proxy();
-
-        // 4. Construct the Main Native Browser Window
-        let title = if is_secure {
-            "NORVA — Private Ghost Session"
-        } else {
-            "NORVA"
-        };
-
-        let window = WindowBuilder::new()
-            .with_title(title)
-            .with_inner_size(LogicalSize::new(1280.0, 840.0))
-            .with_min_inner_size(LogicalSize::new(800.0, 600.0))
-            .build(&event_loop)?;
-
-        // 5. Setup WebKit Context (Isolated storage directory in normal mode; ephemeral in secure mode)
-        let mut web_context = if is_secure {
-            // In Secure Mode, no persistent WebKit context directory is allocated
-            WebContext::new(None)
-        } else {
-            WebContext::new(Some(self.config.web_data_dir.clone()))
-        };
-
-        // 6. Setup IPC Dispatcher
-        let ipc_dispatcher = IpcDispatcher::new(
-            proxy.clone(),
-            db.clone(),
-            query_router.clone(),
-            cache_mgr.clone(),
-        );
-
-        // Clones for closures
-        let db_proto = db.clone();
-        let cache_proto = cache_mgr.clone();
-        let adblock_nav = adblock.clone();
-        let db_nav = db.clone();
-        let state_nav = state.clone();
-        let proxy_nav = proxy.clone();
-        let perm_mgr = permissions_mgr.clone();
-        let state_perm = state.clone();
-
-        // Combined cosmetic CSS + anti-fingerprint protection
-        let cosmetic_css = adblock.get_cosmetic_filter_css();
-        let anti_fp_js = adblock.get_anti_fingerprinting_js();
-        let init_script = format!(
-            r#"
-            (function() {{
-                try {{
-                    const style = document.createElement('style');
-                    style.textContent = `{}`;
-                    if (document.head) {{
-                        document.head.appendChild(style);
-                    }} else {{
-                        document.addEventListener('DOMContentLoaded', () => document.head.appendChild(style));
-                    }}
-                }} catch(e) {{}}
-            }})();
-            {}
-            "#,
-            cosmetic_css, anti_fp_js
-        );
-
-        // 7. Assemble the WebView Builder with all security layers
-        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_incognito(is_secure)
-            .with_initialization_script(&init_script)
-            .with_custom_protocol("norva".to_string(), move |_id, req| {
-                // I am writing this protocol handler because serving internal dashboard pages
-                // directly through memory guarantees instantaneous load times without any local HTTP server port exposure.
-                let uri = req.uri().to_string();
-                let path = if uri.contains("://") {
-                    uri.split("://").nth(1).unwrap_or("newtab").trim_end_matches('/')
-                } else {
-                    "newtab"
-                };
-
-                let html = match path {
-                    "newtab" | "" => {
-                        let stats = db_proto.shields.get_stats().unwrap_or(crate::db::shields_db::ShieldStats {
-                            total_ads_blocked: 0,
-                            total_trackers_blocked: 0,
-                            total_fingerprinters_blocked: 0,
-                            total_params_stripped: 0,
-                            total_all_time: 0,
-                            estimated_bandwidth_saved_kb: 0,
-                        });
-                        let engines = db_proto.settings.get_all_search_engines().unwrap_or_default();
-                        let default_eng = db_proto.settings.get_default_engine();
-                        let cache_mb = (cache_proto.get_cache_size_bytes() as f64) / (1024.0 * 1024.0);
-                        render_newtab_page(&stats, &engines, &default_eng, is_secure, cache_mb)
-                    }
-                    "history" => {
-                        let entries = db_proto.history.get_recent(200).unwrap_or_default();
-                        render_history_page(&entries)
-                    }
-                    "shields" => {
-                        let stats = db_proto.shields.get_stats().unwrap_or(crate::db::shields_db::ShieldStats {
-                            total_ads_blocked: 0,
-                            total_trackers_blocked: 0,
-                            total_fingerprinters_blocked: 0,
-                            total_params_stripped: 0,
-                            total_all_time: 0,
-                            estimated_bandwidth_saved_kb: 0,
-                        });
-                        let events = db_proto.shields.get_recent_blocks(100).unwrap_or_default();
-                        render_shields_page(&stats, &events)
-                    }
-                    "permissions" => {
-                        let perms = db_proto.permissions.get_all_permissions().unwrap_or_default();
-                        let audits = db_proto.permissions.get_recent_audits(100).unwrap_or_default();
-                        render_permissions_page(&perms, &audits)
-                    }
-                    "cookies" => {
-                        let cache_mb = (cache_proto.get_cache_size_bytes() as f64) / (1024.0 * 1024.0);
-                        render_cookies_page(cache_mb)
-                    }
-                    "settings" => {
-                        let engines = db_proto.settings.get_all_search_engines().unwrap_or_default();
-                        let default_eng = db_proto.settings.get_default_engine();
-                        render_settings_page(&engines, &default_eng, is_secure)
-                    }
-                    "bookmarks" => {
-                        let bms = db_proto.bookmarks.get_all().unwrap_or_default();
-                        render_bookmarks_page(&bms)
-                    }
-                    "downloads" => {
-                        let dls = db_proto.downloads.get_recent(100).unwrap_or_default();
-                        render_downloads_page(&dls)
-                    }
-                    "passwords" => {
-                        let creds = db_proto.passwords.get_all().unwrap_or_default();
-                        render_passwords_page(&creds)
-                    }
-                    _ => {
-                        let stats = db_proto.shields.get_stats().unwrap_or_default();
-                        let engines = db_proto.settings.get_all_search_engines().unwrap_or_default();
-                        let default_eng = db_proto.settings.get_default_engine();
-                        let cache_mb = (cache_proto.get_cache_size_bytes() as f64) / (1024.0 * 1024.0);
-                        render_newtab_page(&stats, &engines, &default_eng, is_secure, cache_mb)
-                    }
-                };
-
-                Response::builder()
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Cow::Owned(html.into_bytes()))
-                    .unwrap()
-            })
-            .with_permission_handler(move |kind| {
-                // I am writing this permission interception callback to enforce hardware access rules
-                // across internal/external webcams, microphones, and geolocation sensors.
-                let active_url = state_perm.get_url();
-                perm_mgr.handle_permission_request(kind, Some(&active_url))
-            })
-            .with_navigation_handler(move |url| {
-                // I have upgraded this navigation filter to decouple database writes from the
-                // main navigation callback. Adblock evaluations happen in microseconds without
-                // memory allocations, and history logging is offloaded to a background thread.
-                match adblock_nav.evaluate_url(&url) {
-                    FilterAction::Block { category, domain } => {
-                        println!("[NORVA SHIELD] Blocked {:?} targeting: {}", category, domain);
-                        let count = state_nav.inc_blocked();
-                        let _ = proxy_nav.send_event(NorvaUserEvent::UpdateShieldCount(count));
-                        false
-                    }
-                    FilterAction::SanitizeUrl(clean_url) => {
-                        println!("[NORVA SHIELD] Stripped surveillance parameters -> {}", clean_url);
-                        let count = state_nav.inc_blocked();
-                        let _ = proxy_nav.send_event(NorvaUserEvent::UpdateShieldCount(count));
-                        let _ = proxy_nav.send_event(NorvaUserEvent::Navigate(clean_url));
-                        false
-                    }
-                    FilterAction::Allow => {
-                        // Update active state
-                        state_nav.set_url(&url);
-
-                        // I have written this asynchronous thread dispatch to log browsing history
-                        // off the main thread. This completely decouples disk I/O from page loading.
-                        let db_hist = db_nav.clone();
-                        let url_owned = url.clone();
-                        thread::spawn(move || {
-                            if let Some((query, engine)) = SearchEngine::detect_search(&url_owned) {
-                                let _ = db_hist.history.record_visit(&url_owned, &engine, Some(&query), Some(&engine));
-                            } else {
-                                let _ = db_hist.history.record_visit(&url_owned, &url_owned, None, None);
-                            }
-                        });
-
-                        true
-                    }
-                }
-            })
-            .with_ipc_handler(move |req| {
-                ipc_dispatcher.handle_raw_message(req.body());
-            });
-
-        // 8. Wire document title changed and page load handlers for live UI synchronization
-        let proxy_title = proxy.clone();
-        let proxy_load = proxy.clone();
-        let builder = builder
-            .with_document_title_changed_handler(move |title| {
-                let _ = proxy_title.send_event(NorvaUserEvent::PageTitleChanged(title));
-            })
-            .with_on_page_load_handler(move |_event, url| {
-                let _ = proxy_load.send_event(NorvaUserEvent::PageUrlChanged(url));
-            });
-
-        let start_url = self.initial_url.unwrap_or_else(|| "norva://newtab".to_string());
-
-        // 9. Attach the authentic native GTK Chrome (Tabs, Omnibox, Toolbar, Bookmarks) and WebKit Viewport
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        ))]
-        let (webview, chrome) = {
-            use gtk::prelude::*;
-            use tao::platform::unix::WindowExtUnix;
-            use wry::WebViewBuilderExtUnix;
-
-            let vbox = window
-                .default_vbox()
-                .ok_or_else(|| "Failed to obtain GTK default vbox from Tao window")?;
-            vbox.style_context().add_class("norva-window-vbox");
-
-            let chrome = std::rc::Rc::new(crate::ui::NorvaGtkChrome::new(is_secure));
-            let init_engine = db.settings.get_default_engine();
-            chrome.set_engine_name(&init_engine.id, &init_engine.name);
-
-            // Pack the authentic browser chrome header at the top (strictly no vertical expansion)
-            chrome.root.set_vexpand(false);
-            vbox.pack_start(&chrome.root, false, false, 0);
-
-            // Pack a dedicated webview box to host the WebKitGTK container (takes all remaining space)
-            let webview_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            webview_box.set_vexpand(true);
-            webview_box.set_hexpand(true);
-            vbox.pack_start(&webview_box, true, true, 0);
-
-            let webview = builder
-                .with_url(&start_url)
-                .build_gtk(&webview_box)?;
-
-            // 1. Initial Tab (Tab 1)
-            let proxy_switch = proxy.clone();
-            let proxy_close = proxy.clone();
-            chrome.add_tab(
-                1,
-                "New Tab",
-                &start_url,
-                "",
-                move |id| {
-                    let _ = proxy_switch.send_event(NorvaUserEvent::SwitchTab(id));
-                },
-                move |id| {
-                    let _ = proxy_close.send_event(NorvaUserEvent::CloseTab(id));
-                },
-            );
-
-            // 2. Wire Navigation buttons (Back, Forward, Reload, Home)
-            let proxy_back = proxy.clone();
-            chrome.back_btn.connect_clicked(move |_| {
-                let _ = proxy_back.send_event(NorvaUserEvent::GoBack);
-            });
-
-            let proxy_fwd = proxy.clone();
-            chrome.fwd_btn.connect_clicked(move |_| {
-                let _ = proxy_fwd.send_event(NorvaUserEvent::GoForward);
-            });
-
-            let proxy_reload = proxy.clone();
-            chrome.reload_btn.connect_clicked(move |_| {
-                let _ = proxy_reload.send_event(NorvaUserEvent::Reload);
-            });
-
-            let proxy_home = proxy.clone();
-            chrome.home_btn.connect_clicked(move |_| {
-                let _ = proxy_home.send_event(NorvaUserEvent::Navigate("norva://newtab".to_string()));
-            });
-
-            let proxy_nt = proxy.clone();
-            chrome.new_tab_btn.connect_clicked(move |_| {
-                let _ = proxy_nt.send_event(NorvaUserEvent::NewTab);
-            });
-
-            // 3. Wire Omnibox Enter Activation
-            let omnibox_clone = chrome.omnibox.clone();
-            let qr_clone = query_router.clone();
-            let proxy_omni = proxy.clone();
-            chrome.omnibox.connect_activate(move |_| {
-                let input = omnibox_clone.text().to_string();
-                let trimmed = input.trim();
-                if !trimmed.is_empty() {
-                    let resolved = qr_clone.resolve(trimmed);
-                    let _ = proxy_omni.send_event(NorvaUserEvent::Navigate(resolved.to_url()));
-                }
-            });
-
-            // 4. Wire Bookmarks Bar
-            let db_bm_init = db.clone();
-            if let Ok(bms) = db_bm_init.bookmarks.get_all() {
-                let proxy_bm = proxy.clone();
-                chrome.populate_from_db(&bms, move |url| {
-                    let _ = proxy_bm.send_event(NorvaUserEvent::Navigate(url.to_string()));
-                });
-            } else {
-                let proxy_bm = proxy.clone();
-                chrome.populate_bookmarks(move |url| {
-                    let _ = proxy_bm.send_event(NorvaUserEvent::Navigate(url.to_string()));
-                });
+        // One process per profile: a second launch hands its link to the first.
+        // A secure session is always its own process.
+        let unique = !secure && std::env::var_os("NORVA_NEW_INSTANCE").is_none();
+        let flags = if unique { gio::ApplicationFlags::empty() } else { gio::ApplicationFlags::NON_UNIQUE };
+        let application = gio::Application::new(Some(APP_ID), flags);
+        let open = gio::SimpleAction::new("open", Some(glib::VariantTy::STRING));
+        application.add_action(&open);
+        if application.register(gio::Cancellable::NONE).is_ok() && application.is_remote() {
+            application.activate_action("open", Some(&self.initial_url.unwrap_or_default().to_variant()));
+            if let Some(connection) = application.dbus_connection() {
+                connection.flush_sync(gio::Cancellable::NONE)?;
             }
+            return Ok(());
+        }
 
-            // 5. Wire Bookmark star button (★)
-            let db_star = db.clone();
-            let b_omni = chrome.omnibox.clone();
-            let proxy_star = proxy.clone();
-            let chrome_star = chrome.clone();
-            chrome.bookmark_btn.connect_clicked(move |_| {
-                let url = b_omni.text().to_string();
-                if !url.is_empty() {
-                    let is_bm = db_star.bookmarks.is_bookmarked(&url).unwrap_or(false);
-                    if is_bm {
-                        let _ = db_star.bookmarks.delete_by_url(&url);
-                        chrome_star.set_bookmarked(false);
-                    } else {
-                        let title = if url.starts_with("norva://") {
-                            format!("NORVA {}", url.trim_start_matches("norva://"))
-                        } else {
-                            url.clone()
-                        };
-                        let _ = db_star.bookmarks.add_bookmark(&url, &title, "", "Bookmarks");
-                        chrome_star.set_bookmarked(true);
-                    }
-                    let _ = proxy_star.send_event(NorvaUserEvent::RefreshBookmarks);
-                }
-            });
-
-            // 6. Wire Engine Dropdown Popover
-            let proxy_eng = proxy.clone();
-            chrome.attach_engine_popover(move |id, name| {
-                let _ = proxy_eng.send_event(NorvaUserEvent::SelectEngine {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                });
-            });
-
-            // 7. Wire Shields Popover
-            let proxy_shield = proxy.clone();
-            chrome.attach_shield_popover(move || {
-                let _ = proxy_shield.send_event(NorvaUserEvent::Navigate("norva://shields".to_string()));
-            });
-
-            // 8. Wire Hardware Popovers
-            let proxy_hw = proxy.clone();
-            chrome.attach_hardware_popovers(move || {
-                let _ = proxy_hw.send_event(NorvaUserEvent::Navigate("norva://permissions".to_string()));
-            });
-
-            // 9. Wire Security Popover
-            let proxy_sec = proxy.clone();
-            chrome.attach_security_popover(move || {
-                let _ = proxy_sec.send_event(NorvaUserEvent::Navigate("norva://permissions".to_string()));
-            });
-
-            // 10. Wire Downloads Popover
-            let proxy_dl_nav = proxy.clone();
-            let db_dl_clr = db.clone();
-            chrome.attach_downloads_popover(
-                move || {
-                    let _ = proxy_dl_nav.send_event(NorvaUserEvent::Navigate("norva://downloads".to_string()));
-                },
-                move || {
-                    let _ = db_dl_clr.downloads.clear_all();
-                },
-            );
-
-            // 11. Wire Reader Mode & Zoom Buttons
-            let proxy_reader = proxy.clone();
-            chrome.reader_btn.connect_clicked(move |_| {
-                let _ = proxy_reader.send_event(NorvaUserEvent::ToggleReaderMode);
-            });
-
-            let proxy_zoom = proxy.clone();
-            chrome.zoom_btn.connect_clicked(move |_| {
-                let _ = proxy_zoom.send_event(NorvaUserEvent::ZoomReset);
-            });
-
-            // 12. Wire Find in Page controls
-            let proxy_fn1 = proxy.clone();
-            let fe1 = chrome.find_entry.clone();
-            chrome.find_entry.connect_activate(move |_| {
-                let q = fe1.text().to_string();
-                if !q.is_empty() {
-                    let _ = proxy_fn1.send_event(NorvaUserEvent::FindInPageNext(q));
-                }
-            });
-
-            let proxy_fn2 = proxy.clone();
-            let fe2 = chrome.find_entry.clone();
-            chrome.find_next_btn.connect_clicked(move |_| {
-                let q = fe2.text().to_string();
-                if !q.is_empty() {
-                    let _ = proxy_fn2.send_event(NorvaUserEvent::FindInPageNext(q));
-                }
-            });
-
-            let proxy_fn3 = proxy.clone();
-            let fe3 = chrome.find_entry.clone();
-            chrome.find_prev_btn.connect_clicked(move |_| {
-                let q = fe3.text().to_string();
-                if !q.is_empty() {
-                    let _ = proxy_fn3.send_event(NorvaUserEvent::FindInPagePrev(q));
-                }
-            });
-
-            // 13. Wire 3-dots Menu Popover
-            let proxy_menu_nav = proxy.clone();
-            let proxy_menu_nt = proxy.clone();
-            let proxy_menu_z = proxy.clone();
-            let proxy_menu_f = proxy.clone();
-            chrome.attach_menu_popover(
-                move |url| {
-                    let _ = proxy_menu_nav.send_event(NorvaUserEvent::Navigate(url.to_string()));
-                },
-                move || {
-                    let _ = proxy_menu_nt.send_event(NorvaUserEvent::NewTab);
-                },
-                move |delta| {
-                    if delta == 0.0 {
-                        let _ = proxy_menu_z.send_event(NorvaUserEvent::ZoomReset);
-                    } else if delta > 0.0 {
-                        let _ = proxy_menu_z.send_event(NorvaUserEvent::ZoomIn);
-                    } else {
-                        let _ = proxy_menu_z.send_event(NorvaUserEvent::ZoomOut);
-                    }
-                },
-                move || {
-                    let _ = proxy_menu_f.send_event(NorvaUserEvent::ToggleFindInPage);
-                },
-            );
-
-            // 14. Global Keyboard Shortcuts Hook
-            let proxy_k = proxy.clone();
-            let omni_k = chrome.omnibox.clone();
-            let chrome_k = chrome.clone();
-            window.gtk_window().connect_key_press_event(move |_, key| {
-                use gtk::gdk::keys::constants as k;
-                let state = key.state();
-                let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
-                let alt = state.contains(gtk::gdk::ModifierType::MOD1_MASK);
-                let shift = state.contains(gtk::gdk::ModifierType::SHIFT_MASK);
-                let keyval = key.keyval();
-
-                if ctrl && !shift && (keyval == k::t || keyval == k::T) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::NewTab);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && !shift && (keyval == k::w || keyval == k::W) {
-                    let active_id = *chrome_k.active_tab_id.borrow();
-                    let _ = proxy_k.send_event(NorvaUserEvent::CloseTab(active_id));
-                    return gtk::glib::Propagation::Stop;
-                }
-                if (ctrl && (keyval == k::r || keyval == k::R)) || keyval == k::F5 {
-                    let _ = proxy_k.send_event(NorvaUserEvent::Reload);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if (ctrl && (keyval == k::l || keyval == k::L)) || (alt && (keyval == k::d || keyval == k::D)) {
-                    omni_k.grab_focus();
-                    omni_k.select_region(0, -1);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && !shift && (keyval == k::h || keyval == k::H) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::Navigate("norva://history".to_string()));
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && !shift && (keyval == k::b || keyval == k::B) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::Navigate("norva://bookmarks".to_string()));
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && shift && (keyval == k::b || keyval == k::B) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::ToggleBookmarksBar);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && !shift && (keyval == k::j || keyval == k::J) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::Navigate("norva://downloads".to_string()));
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && !shift && (keyval == k::f || keyval == k::F) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::ToggleFindInPage);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && (keyval == k::plus || keyval == k::equal || keyval == k::KP_Add) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::ZoomIn);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && (keyval == k::minus || keyval == k::KP_Subtract) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::ZoomOut);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if ctrl && (keyval == k::_0 || keyval == k::KP_0) {
-                    let _ = proxy_k.send_event(NorvaUserEvent::ZoomReset);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if keyval == k::Escape {
-                    chrome_k.find_bar.set_visible(false);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if alt && keyval == k::Left {
-                    let _ = proxy_k.send_event(NorvaUserEvent::GoBack);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if alt && keyval == k::Right {
-                    let _ = proxy_k.send_event(NorvaUserEvent::GoForward);
-                    return gtk::glib::Propagation::Stop;
-                }
-                if alt && keyval == k::Home {
-                    let _ = proxy_k.send_event(NorvaUserEvent::Navigate("norva://newtab".to_string()));
-                    return gtk::glib::Propagation::Stop;
-                }
-
-                gtk::glib::Propagation::Proceed
-            });
-
-            // Ensure all GTK chrome widgets are visible and interactive
-            vbox.show_all();
-            window.gtk_window().present();
-
-            (webview, chrome)
-        };
-
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        )))]
-        let webview = builder
-            .with_url(&start_url)
-            .build(&window)?;
-
-        // 10. Run Tao Event Loop
-        let db_event = db.clone();
-        let proxy_tab = proxy.clone();
-
-        event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-
-            match event {
-                Event::UserEvent(user_event) => match user_event {
-                    NorvaUserEvent::Navigate(url) => {
-                        let _ = webview.load_url(&url);
-                        #[cfg(target_os = "linux")]
-                        {
-                            chrome.set_page_loading(true);
-                            let active_id = *chrome.active_tab_id.borrow();
-                            let current_title = chrome.get_tab_title(active_id).unwrap_or_else(|| "Loading...".to_string());
-                            let icon = get_url_icon(&url);
-                            chrome.update_active_tab(&current_title, &url, icon);
-                        }
-                    }
-                    NorvaUserEvent::GoBack => {
-                        let _ = webview.go_back();
-                    }
-                    NorvaUserEvent::GoForward => {
-                        let _ = webview.go_forward();
-                    }
-                    NorvaUserEvent::Reload => {
-                        let _ = webview.reload();
-                    }
-                    NorvaUserEvent::StopLoading => {
-                        let _ = webview.evaluate_script("window.stop();");
-                        #[cfg(target_os = "linux")]
-                        chrome.set_page_loading(false);
-                    }
-                    NorvaUserEvent::EvalScript(script) => {
-                        let _ = webview.evaluate_script(&script);
-                    }
-                    NorvaUserEvent::PageTitleChanged(title) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let active_id = *chrome.active_tab_id.borrow();
-                            let current_url = chrome.get_tab_url(active_id).unwrap_or_default();
-                            let icon = get_url_icon(&current_url);
-                            chrome.update_active_tab(&title, &current_url, icon);
-                        }
-                    }
-                    NorvaUserEvent::PageUrlChanged(url) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let active_id = *chrome.active_tab_id.borrow();
-                            let title = chrome.get_tab_title(active_id).unwrap_or_else(|| "NORVA".to_string());
-                            let icon = get_url_icon(&url);
-                            chrome.update_active_tab(&title, &url, icon);
-                            chrome.set_page_loading(false);
-                            if let Ok(is_bm) = db_event.bookmarks.is_bookmarked(&url) {
-                                chrome.set_bookmarked(is_bm);
-                            }
-                        }
-                    }
-                    NorvaUserEvent::UpdateShieldCount(count) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            chrome.set_shield_count(count);
-                        }
-                    }
-                    NorvaUserEvent::NewTab => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let new_id = chrome.get_next_tab_id();
-                            let p_sw = proxy_tab.clone();
-                            let p_cl = proxy_tab.clone();
-                            chrome.add_tab(
-                                new_id,
-                                "New Tab",
-                                "norva://newtab",
-                                "",
-                                move |id| {
-                                    let _ = p_sw.send_event(NorvaUserEvent::SwitchTab(id));
-                                },
-                                move |id| {
-                                    let _ = p_cl.send_event(NorvaUserEvent::CloseTab(id));
-                                },
-                            );
-                            let _ = webview.load_url("norva://newtab");
-                        }
-                    }
-                    NorvaUserEvent::SwitchTab(id) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            chrome.set_active_tab(id);
-                            if let Some(url) = chrome.get_tab_url(id) {
-                                let _ = webview.load_url(&url);
-                            }
-                        }
-                    }
-                    NorvaUserEvent::CloseTab(id) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let next = chrome.remove_tab(id);
-                            if let Some(next_id) = next {
-                                chrome.set_active_tab(next_id);
-                                if let Some(url) = chrome.get_tab_url(next_id) {
-                                    let _ = webview.load_url(&url);
-                                }
-                            } else {
-                                // All tabs closed: open fresh new tab
-                                let new_id = chrome.get_next_tab_id();
-                                let p_sw = proxy_tab.clone();
-                                let p_cl = proxy_tab.clone();
-                                chrome.add_tab(
-                                    new_id,
-                                    "New Tab",
-                                    "norva://newtab",
-                                    "",
-                                    move |id| {
-                                        let _ = p_sw.send_event(NorvaUserEvent::SwitchTab(id));
-                                    },
-                                    move |id| {
-                                        let _ = p_cl.send_event(NorvaUserEvent::CloseTab(id));
-                                    },
-                                );
-                                let _ = webview.load_url("norva://newtab");
-                            }
-                        }
-                    }
-                    NorvaUserEvent::SelectEngine { id, name } => {
-                        let _ = db_event.settings.set_default_engine(&id);
-                        #[cfg(target_os = "linux")]
-                        chrome.set_engine_name(&id, &name);
-                    }
-                    NorvaUserEvent::ToggleBookmarksBar => {
-                        #[cfg(target_os = "linux")]
-                        chrome.toggle_bookmarks_bar();
-                    }
-                    NorvaUserEvent::ToggleFindInPage => {
-                        #[cfg(target_os = "linux")]
-                        chrome.toggle_find_bar();
-                    }
-                    NorvaUserEvent::FindInPageNext(q) => {
-                        let escaped = q.replace('\\', "\\\\").replace('\'', "\\'");
-                        let _ = webview.evaluate_script(&format!(
-                            "window.find('{}', false, false, true, false, false, false);",
-                            escaped
-                        ));
-                    }
-                    NorvaUserEvent::FindInPagePrev(q) => {
-                        let escaped = q.replace('\\', "\\\\").replace('\'', "\\'");
-                        let _ = webview.evaluate_script(&format!(
-                            "window.find('{}', false, true, true, false, false, false);",
-                            escaped
-                        ));
-                    }
-                    NorvaUserEvent::ZoomIn => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let mut z = *chrome.zoom_level.borrow();
-                            z = (z + 10.0).min(300.0);
-                            chrome.set_zoom_level(z);
-                            let _ = webview.evaluate_script(&format!("document.body.style.zoom = '{:.0}%';", z));
-                        }
-                    }
-                    NorvaUserEvent::ZoomOut => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let mut z = *chrome.zoom_level.borrow();
-                            z = (z - 10.0).max(30.0);
-                            chrome.set_zoom_level(z);
-                            let _ = webview.evaluate_script(&format!("document.body.style.zoom = '{:.0}%';", z));
-                        }
-                    }
-                    NorvaUserEvent::ZoomReset => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            chrome.set_zoom_level(100.0);
-                            let _ = webview.evaluate_script("document.body.style.zoom = '100%';");
-                        }
-                    }
-                    NorvaUserEvent::ToggleReaderMode => {
-                        let script = r#"
-                        (function() {
-                            if (window.__norva_reader_active) {
-                                window.location.reload();
-                                return;
-                            }
-                            window.__norva_reader_active = true;
-                            const article = document.querySelector('article') || document.querySelector('main') || document.body;
-                            const title = document.title;
-                            const content = article.innerHTML;
-                            document.body.innerHTML = `
-                                <div style="max-width: 720px; margin: 40px auto; padding: 24px; font-family: -apple-system, system-ui, serif; line-height: 1.8; font-size: 19px; color: #f1f5f9; background: #090a0f;">
-                                    <div style="font-size: 12px; color: #818cf8; font-weight: 700; margin-bottom: 8px;">NORVA DISTRACTION-FREE READER</div>
-                                    <h1 style="font-size: 32px; font-weight: 800; margin-bottom: 24px; color: #ffffff;">${title}</h1>
-                                    <div>${content}</div>
-                                </div>
-                            `;
-                            document.body.style.background = '#090a0f';
-                        })();
-                        "#;
-                        let _ = webview.evaluate_script(script);
-                    }
-                    NorvaUserEvent::RefreshBookmarks => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            if let Ok(bms) = db_event.bookmarks.get_all() {
-                                let p_b = proxy_tab.clone();
-                                chrome.populate_from_db(&bms, move |u| {
-                                    let _ = p_b.send_event(NorvaUserEvent::Navigate(u.to_string()));
-                                });
-                            }
-                        }
-                    }
-                    NorvaUserEvent::DuplicateTab(id) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            if let Some(url) = chrome.get_tab_url(id) {
-                                let new_id = chrome.get_next_tab_id();
-                                let p_sw = proxy_tab.clone();
-                                let p_cl = proxy_tab.clone();
-                                chrome.add_tab(
-                                    new_id,
-                                    "New Tab",
-                                    &url,
-                                    "",
-                                    move |id| {
-                                        let _ = p_sw.send_event(NorvaUserEvent::SwitchTab(id));
-                                    },
-                                    move |id| {
-                                        let _ = p_cl.send_event(NorvaUserEvent::CloseTab(id));
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    NorvaUserEvent::PinTab(_id) => {}
-                },
-                Event::WindowEvent {
-                    event: WindowEvent::CloseRequested,
-                    ..
-                } => {
-                    *control_flow = ControlFlow::Exit;
-                }
-                _ => {}
+        let app = App::new(self.config)?;
+        app.apply_theme();
+        let weak = Rc::downgrade(&app);
+        let weak = glib::thread_guard::ThreadGuard::new(weak);
+        open.connect_activate(move |_, value| {
+            let url = value.and_then(|v| v.get::<String>()).unwrap_or_default();
+            if let Some(app) = weak.get_ref().upgrade() {
+                app.open_from_outside(&url);
             }
         });
+        app.start_memory_saver();
+        // Ctrl+C, logout and shutdown are ordinary exits, not crashes.
+        const SIGHUP: i32 = 1;
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
+            let weak = Rc::downgrade(&app);
+            glib::unix_signal_add_local(signal, move || {
+                if let Some(app) = weak.upgrade() {
+                    app.quit();
+                    // Backstop for a dialog `quit` cannot close, such as the desktop's file chooser.
+                    let temporary = app.config.secure_mode.then(|| app.config.filter_dir.clone());
+                    glib::timeout_add_seconds_local_once(5, move || {
+                        if let Some(dir) = temporary {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        std::process::exit(0);
+                    });
+                }
+                glib::ControlFlow::Break
+            });
+        }
+
+        // The flag stays set if the process dies without quitting.
+        let crashed = !secure && app.flag("running", false);
+        app.set_pref("running", "true");
+        let lost = app.pref("session", "[]");
+
+        let initial = self.initial_url.map(|u| app.router.resolve(&u).into_url());
+        // Nothing may load before the filters are in place.
+        app.compile_filters(move |app| {
+            let window = Window::new(&app, secure);
+            if !secure {
+                app.restore_session(&window);
+            }
+            match initial {
+                Some(url) => {
+                    window.open_tab(&url, true);
+                }
+                None if window.tabs.borrow().iter().all(|t| t.pinned.get()) => {
+                    window.open_tab(HOME, true);
+                }
+                None => window.activate_last(),
+            }
+            window.present();
+            if crashed {
+                offer_restore(&window, &lost);
+            }
+        });
+        gtk::main();
+
+        if secure {
+            let _ = std::fs::remove_dir_all(filter_dir);
+        }
+        Ok(())
     }
 }
 
-/// Helper function to determine a suitable tab favicon icon based on destination URL.
-fn get_url_icon(_url: &str) -> &'static str {
-    ""
+fn page_settings(javascript: bool) -> Settings {
+    let settings = Settings::new();
+    settings.set_enable_javascript_markup(javascript);
+    settings.set_enable_developer_extras(true);
+    settings.set_enable_smooth_scrolling(true);
+    settings.set_enable_page_cache(true);
+    settings.set_enable_back_forward_navigation_gestures(true);
+    settings.set_enable_fullscreen(true);
+    settings.set_enable_media_stream(true);
+    settings.set_media_playback_requires_user_gesture(true);
+    settings.set_javascript_can_open_windows_automatically(false);
+    settings.set_javascript_can_access_clipboard(false);
+    settings.set_allow_file_access_from_file_urls(false);
+    settings.set_allow_universal_access_from_file_urls(false);
+    settings.set_enable_dns_prefetching(false);
+    settings
+}
+
+/// One file transfer, shown in the downloads popover.
+pub struct Transfer {
+    pub download: Download,
+    pub private: bool,
+    pub path: RefCell<PathBuf>,
+    pub state: Cell<TransferState>,
+    record: Cell<Option<i64>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Active,
+    Done,
+    Failed,
+}
+
+impl Transfer {
+    pub fn name(&self) -> String {
+        self.path.borrow().file_name().map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned())
+    }
+}
+
+pub struct App {
+    pub config: NorvaConfig,
+    pub db: DatabaseManager,
+    pub router: QueryRouter,
+    pub adblock: AdBlockEngine,
+    pub permissions: PermissionsManager,
+    pub vault: RefCell<Option<Vault>>,
+    pub windows: RefCell<Vec<Rc<Window>>>,
+    /// Recently closed normal tabs, newest last.
+    pub closed: RefCell<Vec<String>>,
+    pub transfers: RefCell<Vec<Rc<Transfer>>>,
+    /// Hosts the user chose to open over plain HTTP, for this run only.
+    insecure_hosts: RefCell<BTreeSet<String>>,
+    /// Origins whose certificate failed; WebKit reports repeats less precisely.
+    pub bad_certs: RefCell<BTreeSet<String>>,
+    pub web_settings: Settings,
+    /// The same, for sites where the user switched JavaScript off.
+    pub web_settings_nojs: Settings,
+    style: gtk::CssProvider,
+    context: RefCell<Option<WebContext>>,
+    private_context: RefCell<Option<WebContext>>,
+    block_filter: RefCell<Option<filters::Filter>>,
+    https_filter: RefCell<Option<filters::Filter>>,
+    managers: RefCell<Vec<glib::WeakRef<UserContentManager>>>,
+    seed: u32,
+    next_id: Cell<u64>,
+}
+
+impl App {
+    fn new(config: NorvaConfig) -> Result<Rc<Self>, Box<dyn std::error::Error>> {
+        let db = DatabaseManager::init(&config)?;
+        let web_settings = page_settings(true);
+        let web_settings_nojs = page_settings(false);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+
+        Ok(Rc::new(Self {
+            router: QueryRouter::new(db.settings.clone()),
+            adblock: AdBlockEngine::new(db.shields.clone()),
+            permissions: PermissionsManager::new(db.permissions.clone()),
+            db,
+            config,
+            vault: RefCell::new(None),
+            windows: RefCell::new(Vec::new()),
+            closed: RefCell::new(Vec::new()),
+            transfers: RefCell::new(Vec::new()),
+            insecure_hosts: RefCell::new(BTreeSet::new()),
+            bad_certs: RefCell::new(BTreeSet::new()),
+            web_settings,
+            web_settings_nojs,
+            style: theme::install(),
+            context: RefCell::new(None),
+            private_context: RefCell::new(None),
+            block_filter: RefCell::new(None),
+            https_filter: RefCell::new(None),
+            managers: RefCell::new(Vec::new()),
+            seed: nanos ^ std::process::id().rotate_left(16),
+            next_id: Cell::new(1),
+        }))
+    }
+
+    pub fn next_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
+    }
+
+    // ---- preferences -----------------------------------------------------
+
+    pub fn pref(&self, key: &str, default: &str) -> String {
+        self.db.settings.get_preference(key).ok().flatten().unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        self.pref(key, if default { "true" } else { "false" }) == "true"
+    }
+
+    pub fn set_pref(&self, key: &str, value: &str) {
+        let _ = self.db.settings.set_preference(key, value);
+    }
+
+    pub fn dark(&self) -> bool {
+        theme::is_dark(&self.pref("theme", "dark"))
+    }
+
+    pub fn apply_theme(&self) {
+        theme::apply(&self.style, self.dark());
+        for window in self.windows.borrow().iter() {
+            icons::repaint(window.win.upcast_ref());
+            if let Some(titlebar) = window.win.titlebar() {
+                icons::repaint(&titlebar);
+            }
+        }
+    }
+
+    pub fn default_zoom(&self) -> f64 {
+        self.pref("zoom_default", "1").parse::<f64>().unwrap_or(1.0).clamp(0.3, 4.0)
+    }
+
+    pub fn js_off(&self) -> Vec<String> {
+        self.pref("js_off", "").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    }
+
+    pub fn set_js(&self, host: &str, on: bool) {
+        let mut off = self.js_off();
+        off.retain(|h| h != host);
+        if !on && util::is_host_name(host) {
+            off.push(host.to_string());
+        }
+        self.set_pref("js_off", &off.join(","));
+    }
+
+    // ---- memory saver ------------------------------------------------------
+
+    /// Puts long-unused background tabs to sleep, freeing their web processes.
+    fn start_memory_saver(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(60, move || {
+            let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let minutes: u64 = app.pref("memory_saver", "30").parse().unwrap_or(30);
+            if minutes > 0 {
+                let limit = std::time::Duration::from_secs(minutes * 60);
+                for window in app.windows.borrow().clone() {
+                    let tabs = window.tabs.borrow().clone();
+                    for tab in tabs.iter().filter(|t| t.id != window.active_id()) {
+                        if tab.last_used.get().elapsed() >= limit {
+                            tab.sleep(&window);
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // ---- network -----------------------------------------------------------
+
+    /// Routes both contexts through the configured proxy, e.g. Tor.
+    pub fn apply_proxy(&self) {
+        let proxy = self.pref("proxy", "");
+        for slot in [&self.context, &self.private_context] {
+            if let Some(context) = slot.borrow().as_ref() {
+                set_proxy(context, &proxy);
+            }
+        }
+    }
+
+    /// Deletes cookies, storage and cache belonging to one site.
+    pub fn clear_site_data(self: &Rc<Self>, host: &str, private: bool, done: impl FnOnce() + 'static) {
+        let Some(data) = self.web_context(private).website_data_manager() else { return };
+        let host = host.to_string();
+        let manager = data.clone();
+        data.fetch(WebsiteDataTypes::all(), gio::Cancellable::NONE, move |result| {
+            let records = result.unwrap_or_default();
+            let matching: Vec<&WebsiteData> = records
+                .iter()
+                .filter(|r| r.name().is_some_and(|n| host == n || host.ends_with(&format!(".{n}"))))
+                .collect();
+            if matching.is_empty() {
+                return done();
+            }
+            let done = glib::thread_guard::ThreadGuard::new(done);
+            manager.remove(WebsiteDataTypes::all(), &matching, gio::Cancellable::NONE, move |_| {
+                (done.into_inner())()
+            });
+        });
+    }
+
+    // ---- links from other programs ------------------------------------------
+
+    fn open_from_outside(self: &Rc<Self>, url: &str) {
+        // Anything that can reach the session bus may call this.
+        let url = (util::is_web_url(url) || url.starts_with("file://")).then_some(url);
+        let existing = self.windows.borrow().iter().rev().find(|w| !w.private).cloned();
+        match existing {
+            Some(window) => {
+                if let Some(url) = url {
+                    window.open_tab(url, true);
+                }
+                window.win.present();
+            }
+            None => {
+                let window = Window::new(self, false);
+                window.open_tab(url.unwrap_or(HOME), true);
+                window.present();
+            }
+        }
+    }
+
+    // ---- shields, filters and scripts ------------------------------------
+
+    pub fn shields_off(&self) -> Vec<String> {
+        self.pref("shields_off", "").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    }
+
+    pub fn set_shields(self: &Rc<Self>, host: &str, on: bool, done: impl FnOnce(Rc<Self>) + 'static) {
+        let mut off = self.shields_off();
+        off.retain(|h| h != host);
+        // Only well-formed host names may enter the rule list.
+        let valid = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+        if !on && valid {
+            off.push(host.to_string());
+        }
+        self.set_pref("shields_off", &off.join(","));
+        self.compile_filters(done);
+    }
+
+    pub fn allow_insecure(self: &Rc<Self>, host: &str, done: impl FnOnce(Rc<Self>) + 'static) {
+        self.insecure_hosts.borrow_mut().insert(host.to_string());
+        self.compile_filters(done);
+    }
+
+    /// (Re)builds both rule lists and applies them to every open tab.
+    pub fn compile_filters(self: &Rc<Self>, done: impl FnOnce(Rc<Self>) + 'static) {
+        let dir = self.config.filter_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let block = adblocker::block_rules(&self.shields_off());
+        let https = adblocker::https_rules(self.insecure_hosts.borrow().iter());
+        let app = self.clone();
+        filters::load_or_compile(&dir.clone(), "block", block, move |result| {
+            match result {
+                Ok(filter) => *app.block_filter.borrow_mut() = Some(filter),
+                Err(err) => eprintln!("norva: ad blocking unavailable: {err}"),
+            }
+            filters::load_or_compile(&dir, "https", https, move |result| {
+                match result {
+                    Ok(filter) => *app.https_filter.borrow_mut() = Some(filter),
+                    Err(err) => eprintln!("norva: HTTPS upgrade unavailable: {err}"),
+                }
+                app.refresh_managers();
+                done(app);
+            });
+        });
+    }
+
+    fn equip(&self, manager: &UserContentManager) {
+        manager.remove_all_filters();
+        manager.remove_all_scripts();
+        if let Some(filter) = self.block_filter.borrow().as_ref() {
+            filter.apply(manager);
+        }
+        if self.flag("https_only", true)
+            && let Some(filter) = self.https_filter.borrow().as_ref()
+        {
+            filter.apply(manager);
+        }
+
+        let off = self.shields_off();
+        let patterns: Vec<String> =
+            off.iter().flat_map(|h| [format!("*://{h}/*"), format!("*://*.{h}/*")]).collect();
+        let excluded: Vec<&str> = patterns.iter().map(String::as_str).collect();
+
+        let isolated = |source: &str, when, excluded: &[&str]| {
+            UserScript::for_world(source, UserContentInjectedFrames::TopFrame, when, scripts::WORLD, &[], excluded)
+        };
+        use UserScriptInjectionTime::{End, Start};
+        manager.add_script(&isolated(scripts::BRIDGE, End, &[]));
+        manager.add_script(&isolated(scripts::LOGIN_WATCHER, Start, &[]));
+        let domains: Vec<&str> = adblocker::blocked_domains().collect();
+        manager.add_script(&isolated(&scripts::block_counter(&domains), Start, &excluded));
+
+        if self.flag("fingerprint", true) {
+            manager.add_script(&UserScript::new(
+                &scripts::fingerprint_guard(self.seed),
+                UserContentInjectedFrames::AllFrames,
+                Start,
+                &[],
+                &excluded,
+            ));
+        }
+    }
+
+    pub fn new_manager(&self) -> UserContentManager {
+        let manager = UserContentManager::new();
+        manager.register_script_message_handler_in_world(scripts::WORLD, scripts::WORLD);
+        self.equip(&manager);
+        self.managers.borrow_mut().push(manager.downgrade());
+        manager
+    }
+
+    pub fn refresh_managers(&self) {
+        let live: Vec<UserContentManager> = self.managers.borrow().iter().filter_map(|m| m.upgrade()).collect();
+        *self.managers.borrow_mut() = live.iter().map(|m| m.downgrade()).collect();
+        live.iter().for_each(|m| self.equip(m));
+    }
+
+    // ---- WebKit contexts ---------------------------------------------------
+
+    /// The shared persistent context, or the ephemeral one for private windows.
+    pub fn web_context(self: &Rc<Self>, private: bool) -> WebContext {
+        let slot = if private { &self.private_context } else { &self.context };
+        if let Some(context) = slot.borrow().as_ref() {
+            return context.clone();
+        }
+        let context = if private {
+            WebContext::new_ephemeral()
+        } else {
+            let data = self.config.web_data_dir.to_string_lossy();
+            let cache = self.config.web_cache_dir.to_string_lossy();
+            let manager = WebsiteDataManager::builder()
+                .base_data_directory(&*data)
+                .base_cache_directory(&*cache)
+                .build();
+            WebContext::builder()
+                .website_data_manager(&manager)
+                .process_swap_on_cross_site_navigation_enabled(true)
+                .build()
+        };
+        self.configure(&context, private);
+        set_proxy(&context, &self.pref("proxy", ""));
+        *slot.borrow_mut() = Some(context.clone());
+        context
+    }
+
+    fn configure(self: &Rc<Self>, context: &WebContext, private: bool) {
+        // Must precede the first web process.
+        context.set_sandbox_enabled(true);
+        context.set_spell_checking_enabled(true);
+        if let Some(lang) = glib::language_names().iter().find(|l| l.len() >= 2 && l.as_str() != "C") {
+            let lang = lang.split('.').next().unwrap_or("en_US");
+            context.set_spell_checking_languages(&[lang]);
+        }
+
+        if let Some(data) = context.website_data_manager() {
+            data.set_itp_enabled(true);
+            data.set_tls_errors_policy(TLSErrorsPolicy::Fail);
+        }
+        if let Some(cookies) = context.cookie_manager() {
+            cookies.set_accept_policy(CookieAcceptPolicy::NoThirdParty);
+            if !private {
+                let jar = self.config.web_data_dir.join("cookies");
+                cookies.set_persistent_storage(&jar.to_string_lossy(), CookiePersistentStorage::Text);
+            }
+        }
+        if !private {
+            let icons = self.config.web_cache_dir.join("favicons");
+            context.set_favicon_database_directory(Some(&icons.to_string_lossy()));
+        }
+
+        // Web content may neither load, frame nor fetch `norva://`.
+        if let Some(security) = context.security_manager() {
+            security.register_uri_scheme_as_local("norva");
+            security.register_uri_scheme_as_secure("norva");
+        }
+        let weak = Rc::downgrade(self);
+        context.register_uri_scheme("norva", move |request| serve(&weak, request));
+
+        let weak = Rc::downgrade(self);
+        context.connect_download_started(move |_, download| {
+            if let Some(app) = weak.upgrade() {
+                app.track_download(download, private);
+            }
+        });
+    }
+
+    // ---- downloads ---------------------------------------------------------
+
+    fn track_download(self: &Rc<Self>, download: &Download, private: bool) {
+        let transfer = Rc::new(Transfer {
+            download: download.clone(),
+            private,
+            path: RefCell::new(PathBuf::new()),
+            state: Cell::new(TransferState::Active),
+            record: Cell::new(None),
+        });
+
+        let (weak, item) = (Rc::downgrade(self), transfer.clone());
+        download.connect_decide_destination(move |download, suggested| {
+            let Some(app) = weak.upgrade() else { return false };
+            let dir = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = util::unique_path(&dir, &util::safe_filename(suggested));
+            let Ok(uri) = glib::filename_to_uri(&path, None) else {
+                download.cancel();
+                return true;
+            };
+            download.set_destination(&uri);
+            *item.path.borrow_mut() = path;
+
+            if !item.private {
+                let source = download.request().and_then(|r| r.uri()).unwrap_or_default();
+                let record = app.db.downloads.record_download(
+                    &source,
+                    &item.name(),
+                    &item.path.borrow().to_string_lossy(),
+                    0,
+                    "interrupted",
+                );
+                item.record.set(record.ok());
+            }
+            app.transfers.borrow_mut().push(item.clone());
+            app.windows.borrow().iter().for_each(|w| w.downloads_changed(true));
+            true
+        });
+
+        let item = transfer.clone();
+        download.connect_failed(move |_, _| item.state.set(TransferState::Failed));
+
+        let (weak, item) = (Rc::downgrade(self), transfer);
+        download.connect_finished(move |download| {
+            let Some(app) = weak.upgrade() else { return };
+            if item.state.get() == TransferState::Active {
+                item.state.set(TransferState::Done);
+            }
+            if let Some(id) = item.record.get() {
+                let status = if item.state.get() == TransferState::Done { "completed" } else { "failed" };
+                let _ = app.db.downloads.finish(id, download.received_data_length() as i64, status);
+            }
+            app.windows.borrow().iter().for_each(|w| w.downloads_changed(false));
+        });
+    }
+
+    // ---- session, data and windows ----------------------------------------
+
+    /// Remembers the tabs of normal windows.
+    pub fn save_session(&self) {
+        let windows: Vec<Rc<Window>> = self.windows.borrow().iter().filter(|w| !w.private).cloned().collect();
+        if windows.is_empty() || self.config.secure_mode {
+            return;
+        }
+        let tabs: Vec<SavedTab> = windows
+            .iter()
+            .flat_map(|w| {
+                w.tabs
+                    .borrow()
+                    .iter()
+                    .map(|t| (t.url(), t.title(), t.pinned.get()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(url, _, pinned)| *pinned || util::is_web_url(url))
+            .collect();
+        self.set_pref("session", &serde_json::to_string(&tabs).unwrap_or_default());
+    }
+
+    /// Reopens pinned tabs, and the rest if asked to. Tabs load when first shown.
+    fn restore_session(&self, window: &Rc<Window>) {
+        let tabs: Vec<SavedTab> = serde_json::from_str(&self.pref("session", "[]")).unwrap_or_default();
+        let everything = self.flag("restore_session", false);
+        for (url, title, pinned) in tabs {
+            if restorable(&url) && (pinned || everything) {
+                window.open_lazy_tab(&url, &title, pinned);
+            }
+        }
+    }
+
+    /// History, cookies, caches, site storage and logs.
+    pub fn clear_data(self: &Rc<Self>, then: impl FnOnce() + Send + 'static) {
+        let _ = self.db.history.clear_all();
+        let _ = self.db.downloads.clear_all();
+        let _ = self.db.permissions.clear_audits();
+        let _ = self.db.shields.clear_events();
+        self.closed.borrow_mut().clear();
+        self.set_pref("session", "[]");
+        let data = self.web_context(false).website_data_manager();
+        match data {
+            Some(data) => data.clear(
+                WebsiteDataTypes::all(),
+                glib::TimeSpan::from_seconds(0),
+                gio::Cancellable::NONE,
+                move |_| then(),
+            ),
+            None => then(),
+        }
+    }
+
+    pub fn close_window(self: &Rc<Self>, window: &Rc<Window>) {
+        let other_normal = self.windows.borrow().iter().any(|w| !w.private && !Rc::ptr_eq(w, window));
+        if !window.private && !other_normal {
+            self.save_session();
+        }
+        self.windows.borrow_mut().retain(|w| !Rc::ptr_eq(w, window));
+        if !window.private && other_normal {
+            self.save_session();
+        }
+        window.destroy();
+
+        if !self.windows.borrow().iter().any(|w| w.private) {
+            // Dropping the ephemeral context discards all private site data.
+            self.private_context.borrow_mut().take();
+            self.transfers.borrow_mut().retain(|t| !t.private || t.state.get() == TransferState::Active);
+        }
+        if self.windows.borrow().is_empty() {
+            self.finish();
+        }
+    }
+
+    pub fn quit(self: &Rc<Self>) {
+        self.save_session();
+        // A dialog runs its own loop, which would keep the process alive.
+        for window in gtk::Window::list_toplevels() {
+            if let Some(dialog) = window.downcast_ref::<gtk::Dialog>() {
+                dialog.response(gtk::ResponseType::DeleteEvent);
+            }
+        }
+        let windows: Vec<Rc<Window>> = self.windows.borrow_mut().drain(..).collect();
+        windows.iter().for_each(|w| w.destroy());
+        self.finish();
+    }
+
+    fn finish(self: &Rc<Self>) {
+        self.vault.borrow_mut().take();
+        self.set_pref("running", "false");
+        if self.flag("clear_on_exit", false) && !self.config.secure_mode {
+            self.clear_data(gtk::main_quit);
+        } else {
+            gtk::main_quit();
+        }
+    }
+}
+
+fn set_proxy(context: &WebContext, proxy: &str) {
+    let Some(data) = context.website_data_manager() else { return };
+    if util::is_proxy_uri(proxy) {
+        let mut settings = NetworkProxySettings::new(Some(proxy), &[]);
+        data.set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+    } else {
+        data.set_network_proxy_settings(NetworkProxyMode::Default, None);
+    }
+}
+
+/// Serves `norva://` pages from memory, and only to documents already there.
+fn serve(app: &Weak<App>, request: &URISchemeRequest) {
+    let Some(app) = app.upgrade() else { return };
+    let view = request.web_view();
+    let internal = view
+        .as_ref()
+        .and_then(|v| v.uri())
+        .is_some_and(|u| u.starts_with("norva:"));
+    let uri = request.uri().unwrap_or_default();
+    let name = uri.trim_start_matches("norva://").split(['/', '?', '#']).next().unwrap_or("");
+    let html = if internal {
+        let shields_off = app.shields_off();
+        let js_off = app.js_off();
+        pages::render(
+            &pages::PageContext {
+                db: &app.db,
+                dark: app.dark(),
+                private: view.is_some_and(|v| v.is_ephemeral()),
+                shields_off: &shields_off,
+                js_off: &js_off,
+            },
+            name,
+        )
+    } else {
+        String::new()
+    };
+    let bytes = glib::Bytes::from_owned(html.into_bytes());
+    let length = bytes.len() as i64;
+    request.finish(&gio::MemoryInputStream::from_bytes(&bytes), length, Some("text/html"));
 }

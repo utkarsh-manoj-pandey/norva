@@ -1,81 +1,48 @@
 // ============================================================================
 // NORVA: Native Open-source Rust-based Virtual Access
 // File: src/main.rs
-// Description: Application entrypoint and process supervisor.
+// Description: Application entrypoint.
 // ============================================================================
 
-#![allow(dead_code, unused_imports)]
-
 use norva::{NorvaBrowser, NorvaConfig};
-use std::env;
 
-/// Displays the executive NORVA terminal banner on stdout.
-///
-/// I have written this banner display because launching NORVA should immediately communicate
-/// its security posture: an uncompromising, lightweight, high-performance privacy shield built in pure Rust.
-fn print_norva_banner(secure_mode: bool) {
-    println!(
-        r#"
-  ███╗   ██╗ ██████╗ ██████╗ ██╗   ██╗ █████╗ 
-  ████╗  ██║██╔═══██╗██╔══██╗██║   ██║██╔══██╗
-  ██╔██╗ ██║██║   ██║██████╔╝██║   ██║███████║
-  ██║╚██╗██║██║   ██║██╔══██╗╚██╗ ██╔╝██╔══██║
-  ██║ ╚████║╚██████╔╝██║  ██║ ╚████╔╝ ██║  ██║
-  ╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝  ╚═══╝  ╚═╝  ╚═╝
-  Native Open-source Rust-based Virtual Access
-  High-Security • Anti-Tracking • Hardware Isolated • Multi-Engine
-"#
-    );
+const HELP: &str = "NORVA Browser - Native Open-source Rust-based Virtual Access
+Usage: norva [OPTIONS] [URL or search]
 
-    if secure_mode {
-        println!("  >>> [ACTIVE] SECURE GHOST MODE (Zero-trace volatile memory session)");
-    } else {
-        println!("  >>> [ACTIVE] HARDENED PRIVACY SESSION (5 Isolated SQLite DBs)");
-    }
-    println!("  >>> Camera & Mic: Hardware Zero-Trust Arbiter Active");
-    println!("  >>> Geolocation: Strict Origin Protection Active");
-    println!("  >>> Search Engines: DuckDuckGo | Google | Bing | Yahoo | Ahmia (.onion) | Startpage | Brave | GitHub | Wikipedia");
-    println!("  >>> Anti-Tracking: Active Surveillance Neutralization Online\n");
-}
+Options:
+  -s, --secure, --incognito   Private-only session, nothing kept on disk
+  -h, --help                  Show this help
+  -V, --version               Show the version";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // I have written this CLI argument parser because power users need the ability
-    // to launch NORVA directly into Secure Mode (--secure / --incognito) or navigate
-    // to an initial target URL via the command line.
-    let args: Vec<String> = env::args().collect();
     let mut secure_mode = false;
-    let mut initial_url: Option<String> = None;
+    let mut initial: Option<String> = None;
 
-    for arg in args.iter().skip(1) {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
-            "--secure" | "--incognito" | "-s" => {
-                secure_mode = true;
-            }
+            "--secure" | "--incognito" | "-s" => secure_mode = true,
             "--help" | "-h" => {
-                println!("NORVA Browser - Native Open-source Rust-based Virtual Access");
-                println!("Usage: norva [OPTIONS] [URL]");
-                println!("\nOptions:");
-                println!("  -s, --secure, --incognito    Launch in ephemeral Secure Ghost Mode (zero disk writes)");
-                println!("  -h, --help                   Display this help dialog");
+                println!("{HELP}");
                 return Ok(());
             }
-            url if !url.starts_with('-') => {
-                initial_url = Some(url.to_string());
+            "--version" | "-V" => {
+                println!("norva {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
             }
-            _ => {}
+            other if !other.starts_with('-') => initial = Some(to_address(other)),
+            other => eprintln!("norva: ignoring unknown option {other}"),
         }
     }
 
-    // Display banner
-    print_norva_banner(secure_mode);
+    NorvaBrowser::new(NorvaConfig::init(secure_mode), initial).run()
+}
 
-    // I have written this configuration initialization to create POSIX-isolated profile
-    // paths and prepare separate database files for each use case.
-    let config = NorvaConfig::init(secure_mode);
-
-    // Instantiate and execute the master browser runtime
-    let browser = NorvaBrowser::new(config, initial_url);
-    browser.run()?;
-
-    Ok(())
+/// A path to an existing file, as a file manager passes it, becomes a `file://`
+/// address; everything else is left for the address bar rules.
+fn to_address(argument: &str) -> String {
+    std::fs::canonicalize(argument)
+        .ok()
+        .filter(|path| path.is_file())
+        .and_then(|path| url::Url::from_file_path(path).ok())
+        .map_or_else(|| argument.to_string(), Into::into)
 }

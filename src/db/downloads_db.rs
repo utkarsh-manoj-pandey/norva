@@ -26,7 +26,6 @@ pub struct DownloadEntry {
 #[derive(Clone)]
 pub struct DownloadsDatabase {
     conn: Arc<Mutex<Connection>>,
-    secure_mode: bool,
 }
 
 impl DownloadsDatabase {
@@ -43,7 +42,7 @@ impl DownloadsDatabase {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16000;
+             PRAGMA cache_size = -2000;
              PRAGMA busy_timeout = 5000;",
         )?;
 
@@ -67,7 +66,6 @@ impl DownloadsDatabase {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            secure_mode,
         })
     }
 
@@ -96,6 +94,16 @@ impl DownloadsDatabase {
         conn.execute(
             "UPDATE downloads SET status = ?1 WHERE id = ?2;",
             params![status, id],
+        )?;
+        Ok(())
+    }
+
+    /// Records the final size and state of a transfer.
+    pub fn finish(&self, id: i64, size_bytes: i64, status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET file_size_bytes = ?1, status = ?2 WHERE id = ?3;",
+            params![size_bytes, status, id],
         )?;
         Ok(())
     }
