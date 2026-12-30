@@ -18,7 +18,7 @@ pub use history_db::{HistoryDatabase, HistoryEntry, HistoryStats};
 pub use passwords_db::{PasswordEntry, PasswordsDatabase};
 pub use permissions_db::{PermissionAuditLog, PermissionPolicy, PermissionsDatabase, SitePermission};
 pub use settings_db::{SearchEngineConfig, SettingsDatabase};
-pub use shields_db::{BlockCategory, BlockedEvent, ShieldStats, ShieldsDatabase};
+pub use shields_db::{BlockCategory, BlockedEvent, FilterListEntry, ShieldStats, ShieldsDatabase};
 
 use crate::config::NorvaConfig;
 use rusqlite::Result;

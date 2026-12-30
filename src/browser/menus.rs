@@ -153,8 +153,13 @@ impl Window {
             top.pack_end(&switch, false, false, 6);
             rows.pack_start(&top, false, false, 2);
 
+            let global_on = self.app.db.shields.is_enabled("adblock_enabled", true)
+                || self.app.db.shields.is_enabled("tracker_protection", true);
             let count = tab.blocked.borrow().len();
-            let text = if on {
+            let text = if !global_on {
+                "Ad blocking and tracker protection are turned off globally in Shields."
+                    .to_string()
+            } else if on {
                 format!("Shields are on. {count} tracker or ad elements blocked on this page.")
             } else {
                 "Shields are off for this site.".to_string()

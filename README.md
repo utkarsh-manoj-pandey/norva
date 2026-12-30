@@ -10,222 +10,165 @@
 
 <p align="center">
   <strong>Native Open-source Rust-based Virtual Access</strong><br>
-  <em>High-Security • Anti-Tracking • Hardware Isolated • Multi-Engine Privacy Browser</em>
+  <em>Lightweight • Privacy-First • Native GTK-3 + WebKitGTK • Multi-Vault SQLite Browser</em>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Language-Rust_2024-orange.svg" alt="Rust 2024" />
-  <img src="https://img.shields.io/badge/Security-Zero--Trust-green.svg" alt="Zero-Trust" />
+  <img src="https://img.shields.io/badge/UI-GTK--3-slate.svg" alt="GTK-3" />
   <img src="https://img.shields.io/badge/Engine-WebKitGTK-blue.svg" alt="WebKitGTK" />
-  <img src="https://img.shields.io/badge/Databases-8_Isolated_Vaults-purple.svg" alt="8 Isolated Vaults" />
-  <img src="https://img.shields.io/badge/License-MIT%2FApache--2.0-blueviolet.svg" alt="License" />
+  <img src="https://img.shields.io/badge/Databases-7_Isolated_Vaults-purple.svg" alt="7 Isolated Vaults" />
 </p>
 
-```
-  ███╗   ██╗ ██████╗ ██████╗ ██╗   ██╗ █████╗ 
-  ████╗  ██║██╔═══██╗██╔══██╗██║   ██║██╔══██╗
-  ██╔██╗ ██║██║   ██║██████╔╝██║   ██║███████║
-  ██║╚██╗██║██║   ██║██╔══██╗╚██╗ ██╔╝██╔══██║
-  ██║ ╚████║╚██████╔╝██║  ██║ ╚████╔╝ ██║  ██║
-  ╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝  ╚═══╝  ╚═╝  ╚═╝
-  Native Open-source Rust-based Virtual Access
-  High-Security • Anti-Tracking • Hardware Isolated • Multi-Engine
-```
-
-**NORVA** is a high-performance, lightweight, uncompromising privacy web browser built entirely in **Rust**. Engineered from the ground up to neutralize surveillance capitalism, NORVA gives you total sovereignty over your online presence with zero telemetry, dedicated SQLite data vaults for every subsystem, hardware zero-trust control, lock-free atomic telemetry counters, and seamless support for clearnet and darknet (.onion) search engines.
+**NORVA** is a fast, lightweight privacy web browser written in **Rust (2024 Edition)** directly on **GTK-3** and **WebKitGTK**. It ships with zero telemetry, 7 isolated SQLite databases, sandboxed WebKit processes, an encrypted local password vault, HTTPS-only upgrades, zero-trust device permissions, and a native content blocker supporting updatable EasyList/EasyPrivacy/hosts filter lists alongside custom domain rules.
 
 ---
 
-## ⚡ Core Architecture & Technology Stack
+## Architecture & Technology Stack
 
-| Layer | Technology | Key Capabilities |
+| Layer | Technology | Details |
 | :--- | :--- | :--- |
-| **Backend** | **Rust 2024 Edition** | Zero-cost abstractions, memory safety, thread safety, humanly written architectural rationales across every module. |
-| **Browser Chrome** | **Native GTK-3 (Executive Dark)** | Authentic desktop browser layout: dedicated multi-tab strip at top, navigation toolbar (Back/Forward/Reload/Home), centered Omnibox with live search engine switcher, Privacy Shield counter, hardware zero-trust indicators, 3-dots menu, and Bookmarks bar. |
-| **Web Engine** | **Tao + Wry (WebKitGTK)** | Hardware-accelerated web viewport seamlessly attached below the native chrome, running across Wayland and X11 without distortion. |
-| **Database** | **SQLite (Multi-Vault)** | **8 dedicated, isolated database files** (`history.db`, `permissions.db`, `privacy_shields.db`, `settings.db`, `cache_cookies.db`, `bookmarks.db`, `downloads.db`, `passwords.db`) with Write-Ahead Logging (WAL), 64MB memory caches, busy timeouts, and in-memory Secure Mode. |
-| **Performance** | **Lock-Free Atomic Caches** | Zero-allocation subdomain matching, atomic telemetry counters, asynchronous background cache calculations, and distraction-free reader mode eliminating browser freezes. |
+| **Core** | **Rust 2024 Edition** | Native binary (`norva`), LTO + strip + `panic = "abort"` release profile. |
+| **Browser Chrome** | **GTK-3 (`gtk 0.18`)** | Title-bar tab strip (or vertical tabs sidebar), dark/light/system themes, embedded Cairo-rendered SVG icons, popovers, command switcher. |
+| **Web Engine** | **WebKitGTK (`webkit2gtk 2.0.2`, `v2_40`)** | Sandboxed web processes, ITP enabled, third-party cookies blocked, TLS errors fail closed, DNS prefetching disabled, isolated `norva` script world for internal pages & login prompts. |
+| **Content Blocking** | **`WebKitUserContentFilterStore` + `soup3`** | Compiled binary rule stores cached on disk, chunked under 40,000 rules per filter, built off the UI thread; hardened HTTPS filter updater respecting your configured proxy. |
+| **Storage** | **SQLite (`rusqlite 0.40.2`)** | **7 separate SQLite files** (`WAL`, `temp_store = MEMORY`, 2 MB cache, `busy_timeout = 5000`; `secure_delete = ON` on `passwords.db`), swapped to `:memory:` in `--secure` mode. |
+| **Password Vault** | **Argon2id + XChaCha20-Poly1305** | `argon2` key derivation + per-field AEAD encryption bound to `domain\0username` AAD; secrets open only in native GTK dialogs. |
 
 ---
 
-## 🖥️ Executive Desktop Browser Interface & Layout
+## Privacy Shields & Updatable Filter Lists (`norva://shields`)
 
-<p align="center">
-  <img src="assets/screenshots/norva-newtab-dark.png" alt="NORVA Executive Browser Interface" width="100%" />
-</p>
+NORVA compiles blocking rules natively inside WebKit's content-blocker engine so blocked requests are dropped before reaching the network:
 
-NORVA features an authentic, executive-grade cyber-dark interface free of childish widgets or amateurish clutter:
-
-1. **Top Tab Bar**:
-   - Dedicated tab strip anchored at the very top of the window.
-   - Interactive tabs with document title truncation, status glyphs, and `✕` close buttons.
-   - Active tab indicator physically connected to the toolbar below.
-   - Instant `+` button to open new tabs.
-   - Real-time Session Status Pill (`🔒 GHOST MODE` or `● PRIVACY HARDENED`).
-
-2. **Navigation Toolbar & Centered Omnibox**:
-   - Standard browser controls: Back (`←`), Forward (`→`), Reload (`↻`), and Home (`⌂`).
-   - Centered Omnibox capsule with focus illumination and security badge.
-   - **Search Engine Selector Pill (`DDG ▼`, `Google ▼`, `Bing ▼`, `Yahoo ▼`, `Ahmia ▼`, `GitHub ▼`, `Wiki ▼`)**: Click to switch search providers on the fly.
-   - **Full URL / Search Entry**: Type any URL, domain name, search query, or bang shortcut (`!g`, `!b`, `!ddg`, `!y`, `!ahmia`, `!gh`, `!w`) and press `Enter` to navigate.
-   - **Bookmark Star Button (`☆`)**: One-click bookmarking of active URLs directly into the bookmarks bar.
-
-3. **Status Clusters & Browser Menu**:
-   - **Live Privacy Shield Counter (`🛡️ X Blocked`)**: Increments dynamically as ads and trackers are neutralized. Click to open the Shields dashboard popover.
-   - **Hardware Indicators Cluster (`📷 🎙️ 📍`)**: Instant popovers showing zero-trust status for webcams, microphones, and geolocation sensors, with quick navigation to `norva://permissions`.
-   - **3-Dots Menu (`⋮`)**: Instant access to New Tab, History Vault, Privacy Shields, Site Permissions, Storage & Cache Purge, and Settings.
-
-4. **Bookmarks Bar (Speed Bar)**:
-   - Dedicated speed bar below the toolbar providing instant 1-click access to top privacy and search destinations: DuckDuckGo, Ahmia Tor, EFF Privacy, Tor Project, Wikipedia, Rust Lang, Shields Center, and History Vault.
-
-5. **Start Page (`norva://newtab`)**:
-   - Clean, centered executive layout.
-   - Live Search Box with instant search engine selector tabs and Bang chips.
-   - **Real Threat Telemetry Cards**: Threats Neutralized matrix, Zero-Trust Hardware status, Bandwidth Saved metrics, and Storage Quota.
-   - **Developer & Privacy Speed Dial Placecards**: Real vector-styled destinations (GitHub, DuckDuckGo, Tor Project, EFF, Rust Lang, Hacker News, Wikipedia, Ahmia, Privacy Guides, Startpage).
-   - Instant Vault links to History, Shields, Permissions, Storage, and Settings.
+- **Built-in baseline (works immediately offline)**: 99 high-confidence domains (46 ads, 40 trackers, 6 fingerprinters, 7 cryptominers), 10 ad-network cosmetic selectors, and 28 tracking query parameters (`fbclid`, `gclid`, `gbraid`, `wbraid`, `utm_*`, `msclkid`, `twclid`, `ttclid`, etc.).
+- **Preconfigured HTTPS subscriptions** (zero unprompted network traffic on startup — click **Update now** or enable daily auto-updates in `norva://shields`):
+  - **EasyList** (`ad`, enabled)
+  - **EasyPrivacy** (`tracker`, enabled)
+  - **Peter Lowe's Ad & Tracking List** (`ad`, enabled)
+  - **EasyList Cookie Notices** (`annoyance`, disabled by default)
+- **Custom lists & local import**: Add any public `https://` subscription URL or import local `.txt` / `.list` files (up to 20 MB). Supports **ABP / EasyList / AdGuard**, **hosts** (`0.0.0.0` / `127.0.0.1`), and **plain domain** formats. Unsupported procedural syntax (`#+js`, `#?#`, `:has-text`, mixed `if-domain`/`unless-domain`, non-ASCII regexes) is skipped cleanly so WebKit never rejects a bundle.
+- **Custom domain rules**: Add explicit per-domain `block` (first- and third-party) or `allow` overrides from `norva://shields`. Both `custom_allows` and per-site `shields_off` overrides are appended to every compiled filter chunk (because WebKit evaluates `ignore-previous-rules` per filter object).
+- **Independent protection toggles** (all persisted in `privacy_shields.db`):
+  - Ad blocking (ads, cryptominers, and `ad` lists)
+  - Tracker protection (analytics, telemetry, fingerprinters, and `tracker` lists)
+  - Cosmetic filtering (element hiding and `annoyance` lists)
+  - Tracking-parameter stripping (for omnibox navigation, link clicks, and middle/Ctrl+clicks)
+  - Fingerprint defense (per-session canvas read-back noise + `navigator.globalPrivacyControl = true`)
+  - Auto-update filter lists daily (opt-in, off by default; disabled in `--secure` mode)
+- **Hardened updater**: Uses `soup3` with manual redirect handling (max 5 hops, refuses HTTPS→HTTP downgrades and local/private targets), `ETag` / `If-Modified-Since` conditional fetches, a 30-second timeout, a 20 MB streaming cap, atomic `0600` cache writes, and your configured proxy (`settings.db`).
+- **Compact block counter**: An isolated-world `RESOURCE_WATCHER` reports only external subresource hostnames (no filter list is ever serialized into page JavaScript), and Rust verifies each host against the active `DomainMatcher` (baseline + loaded lists + custom rules + toggles).
 
 ---
 
-## 🗄️ Multi-Database Architecture: "A New DB for Every Use Case"
+## Interface & Built-in Features
 
-<p align="center">
-  <img src="assets/screenshots/norva-multivault-architecture.png" alt="NORVA Multi-Vault SQLite Architecture" width="100%" />
-</p>
-
-Unlike traditional browsers that lump bookmarks, history, telemetry, and site storage into one giant fragile file, NORVA enforces strict architectural compartmentalization:
-
-1. **`history.db`** (Browsing History Vault):
-   - Stores URLs, page titles, search engine queries, timestamps, and visit counts.
-   - Indexed for instantaneous chronological lookups and instant substring searches.
-   - Deduplicates sequential visits to prevent database bloat.
-   - Swapped for `:memory:` in Secure Ghost Mode (zero disk writes).
-
-2. **`permissions.db`** (Hardware & Geolocation Arbiter):
-   - Stores per-origin permission rules (`Allow`, `Block`, `Ask`) for **Internal & External Cameras**, **Internal & External Microphones**, and **Geolocation sensors**.
-   - Maintains a tamper-evident audit log of every device activation attempt.
-
-3. **`privacy_shields.db`** (Anti-Tracking & Adblock Matrix):
-   - Tracks neutralized advertising domains, telemetry beacons, fingerprinters, and cryptominers.
-   - Stores custom domain rules (blocklist/whitelist) and real-time bandwidth savings metrics.
-   - Equipped with in-memory lock-free atomic counters for zero-latency retrieval.
-
-4. **`settings.db`** (Search Engines & Configuration):
-   - Houses the search engine catalog, bang shortcuts, and user preferences.
-   - Keeps search settings safe even if history is purged.
-
-5. **`cache_cookies.db`** (Storage & Cookie Isolation):
-   - Controls per-domain storage policies, ephemeral cookie wipes, third-party cookie blocking, and cache cleanup audits.
-
-6. **`bookmarks.db`** (Bookmarks & Speed Dial Vault):
-   - Houses user-saved bookmarks, folders, favicon glyphs, and speed dials.
-   - Pre-seeded with top privacy and developer destinations.
-   - Supports live toggle and one-click access directly from the Bookmarks Bar (`Ctrl+Shift+B`).
-
-7. **`downloads.db`** (Transfers & Download History):
-   - Audits all completed, in-progress, and cancelled file downloads.
-   - Accessible via the top toolbar download shelf (`📥`) and `norva://downloads`.
-
-8. **`passwords.db`** (Encrypted Local Credentials Vault):
-   - Provides local, zero-telemetry password and credential storage.
-   - Masked password viewing with one-click clipboard copying at `norva://passwords`.
+- **Tab Strip & Vertical Tabs**: Title-bar tabs with pinned tabs, drag reordering, audio mute buttons, idle background tab memory saver (configurable 5 min / 30 min / 2 h / off), and a toggleable vertical tabs sidebar (`Ctrl+Shift+E`).
+- **Navigation Toolbar & Omnibox**: Back/Forward (right-click for tab history menu), Reload/Stop, centered Omnibox with host-name highlighting, local-only suggestions (open tabs, bookmarks, history — keystrokes never leave your machine), zoom badge, password fill button, bookmark star popover, Shields popover, Downloads popover, and main menu.
+- **Bookmarks Bar & Manager**: Folders directly on the bar (`Ctrl+Shift+B`), Netscape HTML bookmark import/export (rejects `javascript:` and `file:` URLs).
+- **Command & Tab Switcher (`Ctrl+Shift+A`)**: Fuzzy search across open tabs, recently closed tabs, and browser commands.
+- **Site Information Popover**: TLS certificate status, per-site JavaScript toggle, per-site cookie & storage wipe, and shortcut to `norva://permissions`.
+- **Page Tools**: Reader view (DOM-only, strips scripts and unsafe attributes), full-document PNG screenshot (`Ctrl+Shift+S`), MHTML save page (`Ctrl+S`), copy clean link (`Ctrl+Shift+C`), view source (`Ctrl+U`), DevTools (`F12` / `Ctrl+Shift+I`), Print (`Ctrl+P`), and Find in page (`Ctrl+F`).
+- **Themes & Proxy**: Dark, Light, and System themes, plus SOCKS5/HTTP(S) proxy configuration (e.g. `socks5://127.0.0.1:9050` for Tor) in `norva://settings`.
+- **Zero-Trust Permissions**: Camera, microphone, geolocation, and notification requests require HTTPS (or `localhost`) and explicit approval; site policies and request audit logs live in `norva://permissions`.
+- **Private Windows & `--secure` Mode**: Private windows use an ephemeral WebKit context that discards cookies/storage on close. Launching with `--secure` / `-s` / `--incognito` also backs every SQLite database with `:memory:` and places temporary compiled filters in a `0700` runtime directory deleted on exit.
 
 ---
 
-## 🔍 First-Class Search Engine Integration
+## 7 Isolated SQLite Vaults
 
-NORVA provides native, out-of-the-box support for 9 major search engines, including Tor-style .onion searches:
+Stored under `$XDG_DATA_HOME/norva/databases/` (directory locked to `0700`; WebKit cookies/site data live in `web_data/` and HTTP cache in `cache/`):
 
-| Engine | Bang Hotkey | Search URL Template | Description |
-| :--- | :--- | :--- | :--- |
-| **DuckDuckGo** | `!ddg` | `https://duckduckgo.com/?q={}` | Default privacy search engine (no tracking) |
-| **Google Search** | `!g` | `https://www.google.com/search?q={}` | Global web search index |
-| **Microsoft Bing** | `!b` | `https://www.bing.com/search?q={}` | Microsoft web search index |
-| **Yahoo Search** | `!y` | `https://search.yahoo.com/search?p={}` | Yahoo search directory |
-| **Ahmia (.onion)** | `!ahmia` / `!onion` | `https://ahmia.fi/search/?q={}` | **Tor .onion hidden services search engine** |
-| **Startpage** | `!sp` | `https://www.startpage.com/sp/search?query={}` | Google results served with total European privacy |
-| **Brave Search** | `!brave` | `https://search.brave.com/search?q={}` | Independent privacy search index |
-| **GitHub** | `!gh` | `https://github.com/search?q={}` | Open-source repositories and code search |
-| **Wikipedia** | `!w` | `https://en.wikipedia.org/wiki/Special:Search?search={}` | Free encyclopedia and open knowledge |
+1. **`history.db`** — Visited URLs, titles, detected search queries, visit counts, and timestamps (`VACUUM` on clear).
+2. **`permissions.db`** — Per-domain `Allow` / `Block` / `Ask` rules for camera, microphone, and location, plus request audit log.
+3. **`privacy_shields.db`** — Blocked event logs (with lock-free atomic counters for ads, trackers, fingerprinters, cryptominers, and stripped params), `filter_lists`, `custom_shield_rules`, and `shield_settings`.
+4. **`settings.db`** — Search engine catalog, bang shortcuts, and browser preferences (kept intact when history is cleared).
+5. **`bookmarks.db`** — Bookmarks, folders, and visit counts (seeded with 8 starters: DuckDuckGo, GitHub, Wikipedia, Rust Lang, Hacker News, Tor Project, EFF Privacy, Brave Search).
+6. **`downloads.db`** — Download transfer history, destinations, sizes, and final states.
+7. **`passwords.db`** — Master-password-protected credentials encrypted with Argon2id + XChaCha20-Poly1305 (`PRAGMA secure_delete = ON`); accessed only via native GTK dialogs.
 
-*You can also register custom search providers directly from `norva://settings`.*
+Internal pages (`norva://newtab`, `history`, `bookmarks`, `downloads`, `passwords`, `shields`, `permissions`, `settings`) carry no scripts and enforce `default-src 'none'; style-src 'unsafe-inline'`.
 
 ---
 
-## 📷 Hardware Zero-Trust: Camera, Microphone & Location
+## Built-in Search Engines & Bangs
 
-- **Internal & External Webcams**: Supports laptop cameras, USB webcams, and DSLR video capture cards.
-- **Internal & External Microphones**: Supports built-in laptop mics, USB podcast mics, and XLR audio interfaces.
-- **Geolocation Protection**: Sites must request permission before obtaining coordinates; rogue attempts are blocked and logged to `permissions.db`.
-- **Granular Controls**: Inspect and toggle site policies (`Allow` / `Block` / `Ask`) anytime at `norva://permissions`.
+| Engine | Bang | URL Template |
+| :--- | :--- | :--- |
+| **DuckDuckGo** *(default)* | `!ddg` | `https://duckduckgo.com/?q={}` |
+| **Google Search** | `!g` | `https://www.google.com/search?q={}` |
+| **Microsoft Bing** | `!b` | `https://www.bing.com/search?q={}` |
+| **Yahoo Search** | `!y` | `https://search.yahoo.com/search?p={}` |
+| **Ahmia (.onion Search)** | `!ahmia` / `!onion` | `https://ahmia.fi/search/?q={}` |
+| **Startpage** | `!sp` | `https://www.startpage.com/sp/search?query={}` |
+| **Brave Search** | `!brave` | `https://search.brave.com/search?q={}` |
+| **GitHub** | `!gh` | `https://github.com/search?q={}` |
+| **Wikipedia** | `!w` | `https://en.wikipedia.org/wiki/Special:Search?search={}` |
 
----
-
-## 🛡️ Anti-Tracking & Ad-Blocking Matrix
-
-NORVA operates an active, multi-layered shield that stops trackers before they touch your computer:
-1. **Socket-Level Ad Blocking**: Pre-emptively severs outgoing connections to DoubleClick, Criteo, Taboola, Outbrain, etc. (200+ surveillance endpoints).
-2. **Behavioral Telemetry Neutralization**: Blocks Google Analytics, Hotjar, Facebook Pixel, Microsoft Clarity, Yandex Metrika, Datadog, NewRelic, and telemetry beacons.
-3. **URL Parameter Sanitization**: Automatically strips 30+ surveillance click tokens (`fbclid`, `gclid`, `gbraid`, `wbraid`, `utm_*`, `msclkid`, `twclid`, `ttclid`, `zanpid`, etc.) when following links.
-4. **Canvas & Audio Anti-Fingerprinting**: Injects microscopic deterministic noise into HTML5 Canvas and AudioContext decoders, rendering fingerprinting useless.
-5. **Cosmetic Ad Collapsing**: Collapses empty banner containers (`.adsbygoogle`, `[id^="google_ads"]`) without disrupting page layout.
+Custom HTTPS search engines can be added from `norva://settings`.
 
 ---
 
-## 🔒 Secure Ghost Mode (Zero Trace)
-
-Launch NORVA with `--secure` or `-s` to enter **Secure Ghost Mode**:
-- **Ephemeral Databases**: Uses in-memory SQLite (`:memory:`)—nothing is written to physical disk.
-- **Zero History**: Navigations are not recorded.
-- **Isolated Storage**: Cookies and storage keys evaporate immediately when the window closes.
-- **Paranoid Shielding**: Maximum anti-fingerprinting noise and ad filtering.
-
----
-
-## 💻 Building and Running
+## Building, Installing & Testing
 
 ### Prerequisites
-- Linux with GTK-3 and WebKitGTK (`webkit2gtk-4.1` or `webkitgtk-6.0`)
-- Rust 1.80+ (`cargo`)
+- Linux with GTK-3 (`gtk+-3.0`), WebKitGTK 4.1 (`webkit2gtk-4.1`, `>= 2.40`), and `libsoup-3.0` development headers
+- Rust toolchain with Edition 2024 support (`cargo`)
 
-### Development Build & Run
+### Build, Run & Install
 ```bash
-# Standard privacy-hardened run
+# Run in standard mode
 cargo run
 
-# Launch in ephemeral Secure Ghost Mode
+# Run in ephemeral secure mode (all SQLite DBs in :memory:)
 cargo run -- --secure
 
-# Launch with initial target URL
+# Open a URL or local file
 cargo run -- https://duckduckgo.com
+
+# Build release binary and install to ~/.local (bin, desktop entry, icon)
+./install.sh
+
+# Uninstall (leaves your profile data untouched)
+./install.sh --uninstall
 ```
 
-### Running Test Suite
+### Tests
 ```bash
-cargo test
+cargo test --all-targets
 ```
+
+Includes unit and integration tests for all 7 databases, query routing, bookmark HTML round-tripping, proxy/host validation, EasyList/hosts/cosmetic parsing, WebKit rule constraints, custom rule overrides, local list imports, theme CSS parsing, icon rendering, and live WebKitGTK content-filter compilation & blocking (`tests/webkit_filters.rs`).
 
 ---
 
-## ⌨️ Full Keyboard Shortcuts Reference
+## Keyboard Shortcuts
 
-| Shortcut | Action | Description |
-| :--- | :--- | :--- |
-| `Ctrl + T` | **New Tab** | Opens a fresh tab with `norva://newtab` |
-| `Ctrl + W` | **Close Tab** | Closes the active browser tab |
-| `Ctrl + R` / `F5` | **Reload** | Reloads current page |
-| `Ctrl + L` / `Alt + D` | **Focus Omnibox** | Highlights address bar for instant query entry |
-| `Ctrl + H` | **History Vault** | Navigates to `norva://history` |
-| `Ctrl + B` | **Bookmarks Vault** | Navigates to `norva://bookmarks` |
-| `Ctrl + Shift + B` | **Toggle Bookmarks Bar** | Shows or hides the top bookmarks speed bar |
-| `Ctrl + J` | **Downloads Manager** | Navigates to `norva://downloads` |
-| `Ctrl + F` | **Find in Page** | Opens interactive in-page search bar |
-| `Ctrl + D` | **Bookmark Tab** | Toggles bookmark star for active tab |
-| `Ctrl + +` / `Ctrl + =` | **Zoom In** | Increments viewport zoom level |
-| `Ctrl + -` | **Zoom Out** | Decrements viewport zoom level |
-| `Ctrl + 0` | **Reset Zoom** | Resets viewport zoom to 100% |
-| `Alt + Left` | **Go Back** | Navigates to previous history page |
-| `Alt + Right` | **Go Forward** | Navigates forward in history |
-| `Alt + Home` | **Home** | Navigates to `norva://newtab` |
-| `Escape` | **Cancel / Dismiss** | Closes Find in Page bar or stops page loading |
-
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+T` / `Ctrl+W` | New tab / Close tab |
+| `Ctrl+Shift+T` | Reopen recently closed tab |
+| `Ctrl+N` / `Ctrl+Shift+N` | New window / New private window |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab (also `Ctrl+PageDown` / `Ctrl+PageUp`) |
+| `Ctrl+Shift+PageDown` / `Ctrl+Shift+PageUp` | Move active tab right / left |
+| `Ctrl+1`–`Ctrl+8`, `Ctrl+9` | Switch to tab 1–8 / Last tab |
+| `Ctrl+L` / `Alt+D` / `F6` | Focus address bar |
+| `Ctrl+R` / `F5` / `Ctrl+Shift+R` | Reload / Hard reload (bypass cache) |
+| `Alt+Left` / `Alt+Right` / `Alt+Home` | Back / Forward / Start page |
+| `Ctrl+F` / `Ctrl+G` / `Ctrl+Shift+G` | Find in page / Next / Previous match |
+| `Ctrl+D` | Bookmark current page (open edit popover) |
+| `Ctrl+B` / `Ctrl+Shift+O` | Bookmarks page (`norva://bookmarks`) |
+| `Ctrl+Shift+B` | Toggle bookmarks bar |
+| `Ctrl+Shift+E` | Toggle vertical tabs sidebar |
+| `Ctrl+Shift+A` | Search tabs, closed tabs, and commands |
+| `Ctrl+H` / `Ctrl+J` / `Ctrl+,` | History / Downloads / Settings |
+| `Ctrl+Shift+L` | Fill saved password |
+| `Ctrl+Shift+S` | Screenshot full page to Downloads |
+| `Ctrl+Shift+C` | Copy clean link (strips tracking parameters) |
+| `Ctrl+S` / `Ctrl+P` / `Ctrl+U` | Save page (MHTML) / Print / View source |
+| `Ctrl+M` | Mute / Unmute active tab |
+| `Ctrl++` (`=`) / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset (also `Ctrl+Scroll`) |
+| `F11` / `F12` (`Ctrl+Shift+I`) | Fullscreen / Developer tools |
+| `Ctrl+Shift+Del` | Clear browsing data prompt |
+| `Escape` | Close find bar, leave fullscreen, or stop loading |
+| `Ctrl+Q` | Quit NORVA |

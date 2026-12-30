@@ -19,7 +19,7 @@ use super::scripts;
 use super::window::Window;
 use crate::config::NorvaConfig;
 use crate::db::DatabaseManager;
-use crate::privacy::{AdBlockEngine, PermissionsManager, adblocker, filters};
+use crate::privacy::{AdBlockEngine, PermissionsManager, ShieldConfig, adblocker, filter_lists, filters};
 use crate::search::QueryRouter;
 use crate::ui::{icons, pages, theme};
 use crate::util;
@@ -108,6 +108,7 @@ impl NorvaBrowser {
             }
         });
         app.start_memory_saver();
+        app.start_filter_updater();
         // Ctrl+C, logout and shutdown are ordinary exits, not crashes.
         const SIGHUP: i32 = 1;
         const SIGINT: i32 = 2;
@@ -226,8 +227,10 @@ pub struct App {
     style: gtk::CssProvider,
     context: RefCell<Option<WebContext>>,
     private_context: RefCell<Option<WebContext>>,
-    block_filter: RefCell<Option<filters::Filter>>,
+    block_filters: RefCell<Vec<filters::Filter>>,
     https_filter: RefCell<Option<filters::Filter>>,
+    pub filter_updating: Cell<bool>,
+    pub filter_status: RefCell<Option<String>>,
     managers: RefCell<Vec<glib::WeakRef<UserContentManager>>>,
     seed: u32,
     next_id: Cell<u64>,
@@ -236,6 +239,13 @@ pub struct App {
 impl App {
     fn new(config: NorvaConfig) -> Result<Rc<Self>, Box<dyn std::error::Error>> {
         let db = DatabaseManager::init(&config)?;
+        // One-time migration: carry legacy `settings.db` "fingerprint" toggle into `shields_db`.
+        if db.settings.get_preference("fingerprint_migrated").ok().flatten().is_none() {
+            if let Ok(Some(val)) = db.settings.get_preference("fingerprint") {
+                let _ = db.shields.set_setting("fingerprint_defense", &val);
+            }
+            let _ = db.settings.set_preference("fingerprint_migrated", "true");
+        }
         let web_settings = page_settings(true);
         let web_settings_nojs = page_settings(false);
 
@@ -260,8 +270,10 @@ impl App {
             style: theme::install(),
             context: RefCell::new(None),
             private_context: RefCell::new(None),
-            block_filter: RefCell::new(None),
+            block_filters: RefCell::new(Vec::new()),
             https_filter: RefCell::new(None),
+            filter_updating: Cell::new(false),
+            filter_status: RefCell::new(None),
             managers: RefCell::new(Vec::new()),
             seed: nanos ^ std::process::id().rotate_left(16),
             next_id: Cell::new(1),
@@ -419,33 +431,219 @@ impl App {
         self.compile_filters(done);
     }
 
-    /// (Re)builds both rule lists and applies them to every open tab.
+    pub fn shield_config(&self) -> ShieldConfig {
+        let mut custom_blocks = Vec::new();
+        let mut custom_allows = Vec::new();
+        for (domain, action) in self.db.shields.get_custom_rules().unwrap_or_default() {
+            if action == "allow" {
+                custom_allows.push(domain);
+            } else {
+                custom_blocks.push(domain);
+            }
+        }
+        ShieldConfig {
+            adblock_enabled: self.db.shields.is_enabled("adblock_enabled", true),
+            tracker_protection: self.db.shields.is_enabled("tracker_protection", true),
+            cosmetic_filtering: self.db.shields.is_enabled("cosmetic_filtering", true),
+            shields_off: self.shields_off(),
+            custom_blocks,
+            custom_allows,
+        }
+    }
+
+    pub fn fingerprint_enabled(&self) -> bool {
+        self.db.shields.is_enabled("fingerprint_defense", true)
+    }
+
+    pub fn set_shield_toggle(self: &Rc<Self>, key: &str, enabled: bool) {
+        let val = if enabled { "true" } else { "false" };
+        let _ = self.db.shields.set_setting(key, val);
+        if key == "fingerprint_defense" {
+            self.set_pref("fingerprint", val);
+            self.refresh_managers();
+        } else if matches!(key, "adblock_enabled" | "tracker_protection" | "cosmetic_filtering") {
+            let weak = Rc::downgrade(self);
+            self.compile_filters(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.reload_internal_pages("shields");
+                }
+            });
+        }
+    }
+
+    pub fn reload_internal_pages(&self, page: &str) {
+        let prefix = format!("norva://{page}");
+        for window in self.windows.borrow().clone() {
+            for tab in window.tabs.borrow().clone() {
+                if tab.url().starts_with(&prefix) {
+                    tab.view.reload();
+                }
+            }
+        }
+    }
+
+    /// (Re)builds modular content-blocker rule lists on a background thread and
+    /// applies the compiled WebKit filters to every open tab.
     pub fn compile_filters(self: &Rc<Self>, done: impl FnOnce(Rc<Self>) + 'static) {
         let dir = self.config.filter_dir.clone();
         let _ = std::fs::create_dir_all(&dir);
-        let block = adblocker::block_rules(&self.shields_off());
+        let config = self.shield_config();
+        let lists = self.db.shields.get_filter_lists().unwrap_or_default();
         let https = adblocker::https_rules(self.insecure_hosts.borrow().iter());
-        let app = self.clone();
-        filters::load_or_compile(&dir.clone(), "block", block, move |result| {
-            match result {
-                Ok(filter) => *app.block_filter.borrow_mut() = Some(filter),
-                Err(err) => eprintln!("norva: ad blocking unavailable: {err}"),
-            }
-            filters::load_or_compile(&dir, "https", https, move |result| {
-                match result {
-                    Ok(filter) => *app.https_filter.borrow_mut() = Some(filter),
-                    Err(err) => eprintln!("norva: HTTPS upgrade unavailable: {err}"),
-                }
-                app.refresh_managers();
-                done(app);
+        let state = glib::thread_guard::ThreadGuard::new((self.clone(), done));
+        let build_dir = dir.clone();
+
+        std::thread::spawn(move || {
+            let bundle = adblocker::build_filter_bundle(&build_dir, &config, &lists);
+            glib::idle_add_once(move || {
+                let (app, done) = state.into_inner();
+                let (chunks, matcher) = bundle;
+                app.adblock.set_matcher(matcher);
+                let app_next = app.clone();
+                let dir_next = dir.clone();
+                filters::load_or_compile_many(&dir, "shield-", chunks, move |compiled, errors| {
+                    for err in errors {
+                        eprintln!("norva: content filter error: {err}");
+                    }
+                    *app_next.block_filters.borrow_mut() = compiled;
+                    let app_final = app_next.clone();
+                    filters::load_or_compile(&dir_next, "https", https, move |result| {
+                        match result {
+                            Ok(filter) => *app_final.https_filter.borrow_mut() = Some(filter),
+                            Err(err) => eprintln!("norva: HTTPS upgrade unavailable: {err}"),
+                        }
+                        app_final.refresh_managers();
+                        done(app_final);
+                    });
+                });
             });
+        });
+    }
+
+    /// Downloads updates for all enabled remote filter list subscriptions.
+    pub fn update_filter_lists(self: &Rc<Self>, manual: bool) {
+        if self.filter_updating.get() {
+            return;
+        }
+        if self.config.secure_mode && !manual {
+            return;
+        }
+        let lists: Vec<_> = self
+            .db
+            .shields
+            .get_filter_lists()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|l| l.enabled && l.url.starts_with("https://"))
+            .collect();
+        if lists.is_empty() {
+            *self.filter_status.borrow_mut() = Some("No enabled remote filter lists.".into());
+            self.reload_internal_pages("shields");
+            return;
+        }
+        self.filter_updating.set(true);
+        *self.filter_status.borrow_mut() = Some(format!("Updating {} filter list(s)…", lists.len()));
+        self.reload_internal_pages("shields");
+        let proxy = self.pref("proxy", "");
+        self.fetch_next_list(lists, proxy, 0, 0);
+    }
+
+    fn fetch_next_list(
+        self: &Rc<Self>,
+        mut remaining: Vec<crate::db::FilterListEntry>,
+        proxy: String,
+        updated: usize,
+        failed: usize,
+    ) {
+        if remaining.is_empty() {
+            self.filter_updating.set(false);
+            let summary = match (updated, failed) {
+                (u, 0) => format!("Updated {u} list(s)."),
+                (u, f) => format!("Updated {u} list(s), {f} failed."),
+            };
+            *self.filter_status.borrow_mut() = Some(summary);
+            let weak = Rc::downgrade(self);
+            self.compile_filters(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.reload_internal_pages("shields");
+                }
+            });
+            return;
+        }
+        let entry = remaining.remove(0);
+        let dir = self.config.filter_dir.clone();
+        let app = self.clone();
+        let id = entry.id.clone();
+        let proxy_next = proxy.clone();
+        filter_lists::fetch_list(
+            &entry.url,
+            entry.etag.clone(),
+            entry.last_modified.clone(),
+            &proxy,
+            move |result| {
+                let (mut updated, mut failed) = (updated, failed);
+                match result {
+                    Ok(filter_lists::FetchOutcome::NotModified) => {
+                        let _ = app.db.shields.record_filter_unchanged(&id);
+                    }
+                    Ok(filter_lists::FetchOutcome::Updated { body, etag, last_modified }) => {
+                        let parsed = filter_lists::parse(&body, true);
+                        if parsed.total_rules == 0 {
+                            let _ = app.db.shields.record_filter_error(&id, "No compatible rules found.");
+                            failed += 1;
+                        } else if let Err(err) = filter_lists::write_cached(&dir, &id, &body) {
+                            let _ = app.db.shields.record_filter_error(&id, &err);
+                            failed += 1;
+                        } else {
+                            let _ = app.db.shields.record_filter_success(
+                                &id,
+                                parsed.total_rules as i64,
+                                etag.as_deref(),
+                                last_modified.as_deref(),
+                            );
+                            updated += 1;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = app.db.shields.record_filter_error(&id, &err);
+                        failed += 1;
+                    }
+                }
+                app.fetch_next_list(remaining, proxy_next, updated, failed);
+            },
+        );
+    }
+
+    /// Opt-in daily background filter update check (disabled by default).
+    fn start_filter_updater(self: &Rc<Self>) {
+        if self.config.secure_mode {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(3600, move || {
+            let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if app.db.shields.is_enabled("auto_update_filters", false) && !app.filter_updating.get() {
+                let now = chrono::Utc::now();
+                let stale = app.db.shields.get_filter_lists().unwrap_or_default().into_iter().any(|l| {
+                    l.enabled
+                        && l.url.starts_with("https://")
+                        && l.last_updated
+                            .as_deref()
+                            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                            .is_none_or(|dt| (now - dt.with_timezone(&chrono::Utc)).num_hours() >= 24)
+                });
+                if stale {
+                    app.update_filter_lists(false);
+                }
+            }
+            glib::ControlFlow::Continue
         });
     }
 
     fn equip(&self, manager: &UserContentManager) {
         manager.remove_all_filters();
         manager.remove_all_scripts();
-        if let Some(filter) = self.block_filter.borrow().as_ref() {
+        for filter in self.block_filters.borrow().iter() {
             filter.apply(manager);
         }
         if self.flag("https_only", true)
@@ -465,10 +663,9 @@ impl App {
         use UserScriptInjectionTime::{End, Start};
         manager.add_script(&isolated(scripts::BRIDGE, End, &[]));
         manager.add_script(&isolated(scripts::LOGIN_WATCHER, Start, &[]));
-        let domains: Vec<&str> = adblocker::blocked_domains().collect();
-        manager.add_script(&isolated(&scripts::block_counter(&domains), Start, &excluded));
+        manager.add_script(&isolated(scripts::RESOURCE_WATCHER, Start, &excluded));
 
-        if self.flag("fingerprint", true) {
+        if self.fingerprint_enabled() {
             manager.add_script(&UserScript::new(
                 &scripts::fingerprint_guard(self.seed),
                 UserContentInjectedFrames::AllFrames,
@@ -742,6 +939,7 @@ fn serve(app: &Weak<App>, request: &URISchemeRequest) {
     let html = if internal {
         let shields_off = app.shields_off();
         let js_off = app.js_off();
+        let filter_status = app.filter_status.borrow().clone();
         pages::render(
             &pages::PageContext {
                 db: &app.db,
@@ -749,6 +947,8 @@ fn serve(app: &Weak<App>, request: &URISchemeRequest) {
                 private: view.is_some_and(|v| v.is_ephemeral()),
                 shields_off: &shields_off,
                 js_off: &js_off,
+                filter_updating: app.filter_updating.get(),
+                filter_status: filter_status.as_deref(),
             },
             name,
         )

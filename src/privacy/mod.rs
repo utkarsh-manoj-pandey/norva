@@ -5,8 +5,10 @@
 // ============================================================================
 
 pub mod adblocker;
+pub mod filter_lists;
 pub mod filters;
 pub mod permissions_manager;
 
-pub use adblocker::{AdBlockEngine, FilterAction};
+pub use adblocker::{AdBlockEngine, FilterAction, ShieldConfig};
+pub use filter_lists::DomainMatcher;
 pub use permissions_manager::{PermissionsManager, Sensor};

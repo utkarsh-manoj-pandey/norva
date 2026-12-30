@@ -40,15 +40,19 @@ impl NorvaConfig {
         let web_cache_dir = base.join("cache");
 
         let filter_dir = if secure_mode {
-            dirs::runtime_dir()
+            let dir = dirs::runtime_dir()
                 .unwrap_or_else(std::env::temp_dir)
-                .join(format!("norva-{}", std::process::id()))
+                .join(format!("norva-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            dir
         } else {
-            for dir in [&base, &db_dir, &web_data_dir, &web_cache_dir] {
+            let filter_dir = base.join("filters");
+            for dir in [&base, &db_dir, &web_data_dir, &web_cache_dir, &filter_dir] {
                 let _ = fs::create_dir_all(dir);
                 let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
             }
-            base.join("filters")
+            filter_dir
         };
 
         let db = |name: &str| {

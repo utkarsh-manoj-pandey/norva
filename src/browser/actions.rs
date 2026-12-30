@@ -7,15 +7,24 @@
 
 use std::rc::Rc;
 
+use gtk::prelude::*;
 use serde_json::Value;
 use webkit2gtk::WebViewExt;
 
 use super::window::{Cmd, Window};
 use super::{app::HOME, vault_ui};
-use crate::privacy::adblocker;
+use crate::privacy::filter_lists;
 use crate::util;
 
 const MAX_MESSAGE: usize = 16 * 1024;
+const SHIELD_KEYS: &[&str] = &[
+    "adblock_enabled",
+    "tracker_protection",
+    "fingerprint_defense",
+    "strip_tracking_params",
+    "cosmetic_filtering",
+    "auto_update_filters",
+];
 
 pub fn handle(window: &Rc<Window>, tab_id: u64, raw: &str) {
     if raw.len() > MAX_MESSAGE {
@@ -28,7 +37,7 @@ pub fn handle(window: &Rc<Window>, tab_id: u64, raw: &str) {
     let action = field("a");
 
     if util::is_web_url(&url) {
-        // A web page may only report blocked elements and login submissions.
+        // A web page may only report candidate blocked hosts and login submissions.
         match action.as_str() {
             "blocked" => blocked(window, tab_id, &url, &message),
             "login" => vault_ui::offer_save(window, &tab, &field("username"), field("password")),
@@ -101,6 +110,76 @@ pub fn handle(window: &Rc<Window>, tab_id: u64, raw: &str) {
                 }
             });
         }
+        "shield-toggle" => {
+            redraw = false;
+            let key = field("key");
+            let value = field("value");
+            if SHIELD_KEYS.contains(&key.as_str()) && matches!(value.as_str(), "true" | "false") {
+                app.set_shield_toggle(&key, value == "true");
+                app.reload_internal_pages("shields");
+            }
+        }
+        "shield-rule-add" => {
+            redraw = false;
+            add_shield_rule(window, &field("domain"), &field("action"));
+        }
+        "shield-rule-delete" => {
+            redraw = false;
+            let domain = field("domain");
+            if !domain.is_empty() {
+                let _ = db.shields.delete_custom_rule(&domain);
+                let weak = Rc::downgrade(window);
+                app.compile_filters(move |_| {
+                    if let Some(w) = weak.upgrade() {
+                        w.app.reload_internal_pages("shields");
+                    }
+                });
+            }
+        }
+        "shields-clear-events" => {
+            let _ = db.shields.clear_events();
+        }
+        "filter-toggle" => {
+            redraw = false;
+            let list_id = field("key");
+            let value = field("value");
+            if filter_lists::is_valid_list_id(&list_id) && matches!(value.as_str(), "true" | "false") {
+                let _ = db.shields.set_filter_list_enabled(&list_id, value == "true");
+                let weak = Rc::downgrade(window);
+                app.compile_filters(move |_| {
+                    if let Some(w) = weak.upgrade() {
+                        w.app.reload_internal_pages("shields");
+                    }
+                });
+            }
+        }
+        "filter-update" => {
+            redraw = false;
+            app.update_filter_lists(true);
+        }
+        "filter-add" => {
+            redraw = false;
+            add_filter_subscription(window, &field("name"), &field("url"), &field("category"));
+        }
+        "filter-import" => {
+            redraw = false;
+            import_filter_list(window);
+        }
+        "filter-delete" => {
+            redraw = false;
+            let list_id = field("list");
+            if filter_lists::is_valid_list_id(&list_id)
+                && db.shields.delete_filter_list(&list_id).unwrap_or(false)
+            {
+                filter_lists::remove_cached(&app.config.filter_dir, &list_id);
+                let weak = Rc::downgrade(window);
+                app.compile_filters(move |_| {
+                    if let Some(w) = weak.upgrade() {
+                        w.app.reload_internal_pages("shields");
+                    }
+                });
+            }
+        }
         "engine" => {
             let _ = db.settings.set_default_engine(&field("value"));
         }
@@ -142,20 +221,107 @@ fn blocked(window: &Rc<Window>, tab_id: u64, url: &str, message: &Value) {
     let Some(tab) = window.tab(tab_id) else { return };
     let Some(hosts) = message.get("hosts").and_then(Value::as_array) else { return };
     let page = util::host_of(url).unwrap_or_default();
+    let page_exempt = window
+        .app
+        .shields_off()
+        .iter()
+        .any(|off| page == *off || page.ends_with(&format!(".{off}")));
+    if page_exempt {
+        return;
+    }
     for host in hosts.iter().filter_map(Value::as_str).take(50) {
-        // Verify the claim against our own list before counting it.
-        let Some(category) = adblocker::category_of(host) else { continue };
+        let host = host.to_ascii_lowercase();
+        // Verify every host against our active matcher (baseline + loaded lists + custom rules + toggles).
+        let Some(category) = window.app.adblock.classify_host(&host) else { continue };
         let seen = tab.blocked.borrow().len();
-        if seen >= 200 {
+        if seen >= 300 {
             break;
         }
         tab.blocked.borrow_mut().insert(format!("{host}#{seen}"));
         if !window.private {
-            let _ = window.app.db.shields.record_block(category, host, &page);
+            let _ = window.app.db.shields.record_block(category, &host, &page);
         }
     }
     if window.active_id() == tab_id {
         window.set_blocked_count(tab.blocked.borrow().len());
+    }
+}
+
+fn add_shield_rule(window: &Rc<Window>, domain: &str, rule_action: &str) {
+    let Some(norm) = filter_lists::normalize_domain(domain) else {
+        window.confirm("Rule not added", "Enter a plain domain name such as ads.example.com.", "OK");
+        return;
+    };
+    let action = if rule_action == "allow" { "allow" } else { "block" };
+    if let Err(err) = window.app.db.shields.set_custom_rule(&norm, action) {
+        window.confirm("Rule not added", &err.to_string(), "OK");
+        return;
+    }
+    let weak = Rc::downgrade(window);
+    window.app.compile_filters(move |_| {
+        if let Some(w) = weak.upgrade() {
+            w.app.reload_internal_pages("shields");
+        }
+    });
+}
+
+fn add_filter_subscription(window: &Rc<Window>, name: &str, url: &str, category: &str) {
+    let name = name.trim();
+    let url = url.trim();
+    if name.is_empty() || !filter_lists::is_valid_subscription_url(url) {
+        window.confirm(
+            "Filter list not added",
+            "Provide a name and a public https:// filter list URL.",
+            "OK",
+        );
+        return;
+    }
+    let id = filter_lists::slug_id(name);
+    let category = match category {
+        "ad" | "tracker" | "annoyance" => category,
+        _ => "ad",
+    };
+    if let Err(err) = window.app.db.shields.upsert_filter_list(&id, name, url, category, true) {
+        window.confirm("Filter list not added", &err.to_string(), "OK");
+        return;
+    }
+    window.app.update_filter_lists(true);
+}
+
+fn import_filter_list(window: &Rc<Window>) {
+    let dialog = gtk::FileChooserNative::new(
+        Some("Import filter list"),
+        Some(&window.win),
+        gtk::FileChooserAction::Open,
+        Some("_Import"),
+        Some("_Cancel"),
+    );
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Filter lists (*.txt)"));
+    filter.add_pattern("*.txt");
+    filter.add_pattern("*.list");
+    dialog.add_filter(filter);
+    if dialog.run() != gtk::ResponseType::Accept {
+        return;
+    }
+    let Some(path) = dialog.filename() else { return };
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Local list");
+    let id = filter_lists::slug_id(stem);
+    match filter_lists::import_local_file(&window.app.config.filter_dir, &id, &path) {
+        Ok(rule_count) => {
+            let _ = window.app.db.shields.upsert_filter_list(&id, stem, "local", "custom", true);
+            let _ = window.app.db.shields.record_filter_success(&id, rule_count as i64, None, None);
+            window.toast(&format!("Imported {rule_count} rules from {stem}"));
+            let weak = Rc::downgrade(window);
+            window.app.compile_filters(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.app.reload_internal_pages("shields");
+                }
+            });
+        }
+        Err(err) => {
+            window.confirm("Filter list not imported", &err, "OK");
+        }
     }
 }
 
@@ -200,7 +366,8 @@ fn set_preference(window: &Rc<Window>, key: &str, value: &str) {
     app.set_pref(key, value);
     match key {
         "theme" => app.apply_theme(),
-        "https_only" | "fingerprint" => app.refresh_managers(),
+        "https_only" => app.refresh_managers(),
+        "fingerprint" => app.set_shield_toggle("fingerprint_defense", value == "true"),
         "vertical_tabs" => app.windows.borrow().iter().for_each(|w| w.set_vertical(value == "true")),
         _ => {}
     }

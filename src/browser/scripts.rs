@@ -54,39 +54,37 @@ pub const LOGIN_WATCHER: &str = r#"
 })();
 "#;
 
-/// Reports elements that point at blocked third parties, for the shield count.
-/// (The blocking itself is done natively by WebKit's content filter.)
-pub fn block_counter(domains: &[&str]) -> String {
-    let list = serde_json::to_string(domains).unwrap_or_else(|_| "[]".into());
-    format!(
-        r#"(() => {{
+/// Reports external subresource URLs so Rust can classify blocked trackers/ads
+/// against all active filter lists without injecting huge domain arrays into pages.
+/// (The blocking itself happens natively inside WebKit's content filter engine.)
+pub const RESOURCE_WATCHER: &str = r#"
+(() => {
   if (!location.protocol.startsWith('http')) return;
-  const list = new Set({list});
   const seen = new Set();
   let timer = 0;
-  const blocked = h => {{
-    if (h === location.hostname) return false;
-    for (let p = h; p.includes('.'); p = p.slice(p.indexOf('.') + 1))
-      if (list.has(p)) return !(location.hostname === p || location.hostname.endsWith('.' + p));
-    return false;
-  }};
-  const scan = () => {{
+  const scan = () => {
     timer = 0;
     const fresh = [];
-    document.querySelectorAll('script[src],img[src],iframe[src]').forEach(el => {{
-      if (seen.has(el.src) || seen.size >= 200) return;
-      let host;
-      try {{ host = new URL(el.src, location.href).hostname; }} catch {{ return; }}
-      if (blocked(host)) {{ seen.add(el.src); fresh.push(host); }}
-    }});
-    if (fresh.length) window.webkit.messageHandlers.norva.postMessage(JSON.stringify({{ a: 'blocked', hosts: fresh }}));
-  }};
-  const later = () => {{ if (!timer) timer = setTimeout(scan, 500); }};
-  new MutationObserver(later).observe(document, {{ childList: true, subtree: true }});
+    document.querySelectorAll('script[src],img[src],iframe[src],link[href]').forEach(el => {
+      const raw = el.getAttribute('src') || el.getAttribute('href');
+      if (!raw || seen.size >= 300) return;
+      let parsed;
+      try { parsed = new URL(raw, location.href); } catch { return; }
+      if (!parsed.protocol.startsWith('http')) return;
+      if (parsed.hostname === location.hostname) return;
+      const key = parsed.origin + parsed.pathname;
+      if (seen.has(key)) return;
+      seen.add(key);
+      fresh.push(parsed.hostname);
+    });
+    for (let i = 0; i < fresh.length; i += 50)
+      window.webkit.messageHandlers.norva.postMessage(JSON.stringify({ a: 'blocked', hosts: fresh.slice(i, i + 50) }));
+  };
+  const later = () => { if (!timer) timer = setTimeout(scan, 400); };
+  new MutationObserver(later).observe(document, { childList: true, subtree: true });
   addEventListener('load', later);
-}})();"#
-    )
-}
+})();
+"#;
 
 /// Runs in the page's own world: perturbs canvas read-back with a per-session
 /// seed (without altering the visible canvas) and sends Global Privacy Control.

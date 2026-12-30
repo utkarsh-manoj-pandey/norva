@@ -454,3 +454,219 @@ fn file_addresses_are_not_searched_for() {
     // A blank page is not a search query either.
     assert_eq!(router.resolve("about:blank").into_url(), "about:blank");
 }
+
+#[test]
+fn shields_db_persists_cryptominers_filter_lists_and_custom_rules() {
+    use norva::db::shields_db::{BlockCategory, ShieldsDatabase};
+
+    let dir = get_test_dir("shields_extended");
+    let db_path = dir.join("privacy_shields.db");
+
+    {
+        let db = ShieldsDatabase::new(&db_path).unwrap();
+        db.record_block(BlockCategory::Cryptominer, "coinhive.com", "site.example").unwrap();
+        db.record_block(BlockCategory::Ad, "doubleclick.net", "site.example").unwrap();
+        let stats = db.get_stats().unwrap();
+        assert_eq!(stats.total_cryptominers_blocked, 1);
+        assert_eq!(stats.total_ads_blocked, 1);
+
+        let lists = db.get_filter_lists().unwrap();
+        assert_eq!(lists.len(), 4);
+        assert!(lists.iter().any(|l| l.id == "easylist" && l.enabled));
+        assert!(lists.iter().any(|l| l.id == "cookiemonster" && !l.enabled));
+
+        // Built-in list cannot be deleted, only disabled.
+        assert!(!db.delete_filter_list("easylist").unwrap());
+        db.set_filter_list_enabled("easylist", false).unwrap();
+
+        // Custom list lifecycle.
+        db.upsert_filter_list("custom-test-1", "Test List", "https://example.com/list.txt", "tracker", true).unwrap();
+        db.record_filter_success("custom-test-1", 42, Some("\"etag1\""), None).unwrap();
+        let custom = db.get_filter_lists().unwrap().into_iter().find(|l| l.id == "custom-test-1").unwrap();
+        assert_eq!(custom.rule_count, 42);
+        assert_eq!(custom.etag.as_deref(), Some("\"etag1\""));
+        db.record_filter_error("custom-test-1", "timeout").unwrap();
+        let custom = db.get_filter_lists().unwrap().into_iter().find(|l| l.id == "custom-test-1").unwrap();
+        assert_eq!(custom.last_error.as_deref(), Some("timeout"));
+        assert_eq!(custom.rule_count, 42);
+        db.record_filter_unchanged("custom-test-1").unwrap();
+        let custom = db.get_filter_lists().unwrap().into_iter().find(|l| l.id == "custom-test-1").unwrap();
+        assert!(custom.last_error.is_none());
+        assert!(db.delete_filter_list("custom-test-1").unwrap());
+
+        // Custom rule normalization.
+        db.set_custom_rule("*.ADS.Example.com.", "block").unwrap();
+        db.set_custom_rule("good.example", "allow").unwrap();
+        let rules = db.get_custom_rules().unwrap();
+        assert_eq!(rules, vec![("ads.example.com".to_string(), "block".to_string()), ("good.example".to_string(), "allow".to_string())]);
+    }
+
+    // Reopen and verify cryptominer counter survives restart.
+    let db = ShieldsDatabase::new(&db_path).unwrap();
+    let stats = db.get_stats().unwrap();
+    assert_eq!(stats.total_cryptominers_blocked, 1);
+    assert_eq!(stats.total_ads_blocked, 1);
+    assert_eq!(stats.total_all_time, 2);
+    db.clear_events().unwrap();
+    assert_eq!(db.get_stats().unwrap().total_all_time, 0);
+}
+
+#[test]
+fn filter_list_parser_enforces_webkit_constraints() {
+    use norva::privacy::filter_lists;
+
+    let sample = r#"
+[Adblock Plus 2.0]
+! Comment line
+# Hosts comment
+||ads.example.com^$third-party
+||cdn.tracker.test/beacon/*$script,domain=news.example|blog.example
+||mixed.example^$domain=a.example|~b.example
+||bad.example^$badfilter
+||unwanted.example^$object
+@@||safe.example.com^
+@@||trusted.example^$document
+0.0.0.0 hosts-ad.example
+127.0.0.1 localhost
+tracker-only.example
+##.global-ad-slot
+##div:has-text(Sponsored)
+news.example##.promo-box
+~good.example##.cookie-wall
+a.example,~b.example##.mixed-skip
+example.com#+js(abort-on-property-read, foo)
+"#;
+
+    let parsed = filter_lists::parse(sample, true);
+    assert!(parsed.domains.contains(&"ads.example.com".to_string()));
+    assert!(parsed.domains.contains(&"hosts-ad.example".to_string()));
+    assert!(parsed.domains.contains(&"tracker-only.example".to_string()));
+    assert!(!parsed.domains.contains(&"localhost".to_string()));
+    assert!(!parsed.domains.contains(&"mixed.example".to_string()));
+    assert!(!parsed.domains.contains(&"bad.example".to_string()));
+    assert!(!parsed.domains.contains(&"unwanted.example".to_string()));
+    assert_eq!(parsed.exception_rules.len(), 2);
+    assert_eq!(parsed.global_cosmetic, vec![".global-ad-slot".to_string()]);
+    assert_eq!(parsed.domain_cosmetic.len(), 2);
+
+    // Every generated trigger must respect WebKit's subset.
+    let mut all_rules = parsed.network_rules.clone();
+    all_rules.extend(parsed.exception_rules.clone());
+    all_rules.extend(filter_lists::cosmetic_rules(&parsed.global_cosmetic, &parsed.domain_cosmetic));
+    for rule in &all_rules {
+        let trigger = rule.get("trigger").unwrap();
+        let url_filter = trigger.get("url-filter").unwrap().as_str().unwrap();
+        assert!(url_filter.is_ascii(), "non-ASCII url-filter: {url_filter}");
+        assert!(!url_filter.contains('|'), "unsupported alternation in url-filter: {url_filter}");
+        assert!(
+            !(trigger.get("if-domain").is_some() && trigger.get("unless-domain").is_some()),
+            "trigger mixes if-domain and unless-domain: {trigger}"
+        );
+    }
+}
+
+#[test]
+fn filter_list_validation_and_chunk_overrides() {
+    use norva::privacy::filter_lists;
+    use serde_json::json;
+
+    assert!(filter_lists::is_valid_subscription_url("https://easylist.to/easylist/easylist.txt"));
+    for bad in [
+        "http://easylist.to/easylist/easylist.txt",
+        "file:///etc/passwd",
+        "https://user:pass@example.com/list.txt",
+        "https://127.0.0.1/list.txt",
+        "https://localhost/list.txt",
+        "https://192.168.1.1/list.txt",
+    ] {
+        assert!(!filter_lists::is_valid_subscription_url(bad), "{bad}");
+    }
+
+    assert!(filter_lists::is_valid_list_id("easylist"));
+    assert!(filter_lists::is_valid_list_id("custom-my_list-1"));
+    for bad in ["", "../evil", "a/b", "UPPER", "has space"] {
+        assert!(!filter_lists::is_valid_list_id(bad), "{bad}");
+    }
+
+    let tail = vec![json!({
+        "trigger": { "url-filter": ".*", "if-domain": ["*allowed.example"] },
+        "action": { "type": "ignore-previous-rules" },
+    })];
+    let rules = vec![json!({
+        "trigger": { "url-filter": "^https://a\\.example/" },
+        "action": { "type": "block" },
+    })];
+    let chunks = filter_lists::pack_chunks(rules, &tail);
+    assert_eq!(chunks.len(), 1);
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&chunks[0]).unwrap();
+    assert_eq!(arr.last().unwrap()["action"]["type"], "ignore-previous-rules");
+}
+
+#[test]
+fn adblock_bundle_honors_toggles_custom_rules_and_imported_lists() {
+    use norva::db::shields_db::{BlockCategory, ShieldsDatabase};
+    use norva::privacy::adblocker::{AdBlockEngine, ShieldConfig, build_filter_bundle};
+    use norva::privacy::filter_lists;
+
+    let dir = get_test_dir("bundle");
+    let db = Arc::new(ShieldsDatabase::new(&dir.join("shields.db")).unwrap());
+    let src_list = dir.join("sample.txt");
+    fs::write(&src_list, "||custom-tracker.example^\n0.0.0.0 imported-ad.example\n##.imported-banner\n").unwrap();
+    let count = filter_lists::import_local_file(&dir, "custom-sample", &src_list).unwrap();
+    assert_eq!(count, 3);
+    db.upsert_filter_list("custom-sample", "Sample", "local", "tracker", true).unwrap();
+
+    // Reject empty/non-rule local file.
+    let empty = dir.join("empty.txt");
+    fs::write(&empty, "! just comments\n").unwrap();
+    assert!(filter_lists::import_local_file(&dir, "custom-empty", &empty).is_err());
+
+    let lists = db.get_filter_lists().unwrap();
+    let config = ShieldConfig {
+        adblock_enabled: true,
+        tracker_protection: true,
+        cosmetic_filtering: true,
+        shields_off: vec!["exempt.example".to_string()],
+        custom_blocks: vec!["manual-block.example".to_string()],
+        custom_allows: vec!["manual-allow.example".to_string()],
+    };
+    let (chunks, matcher) = build_filter_bundle(&dir, &config, &lists);
+    assert!(chunks.iter().any(|(name, _)| name.starts_with("shield-ads-")));
+    assert!(chunks.iter().any(|(name, _)| name.starts_with("shield-trackers-")));
+    assert!(chunks.iter().any(|(name, _)| name.starts_with("shield-cosmetic-")));
+
+    // Every chunk must carry `shields_off` override at the end.
+    for (name, json_str) in &chunks {
+        let arr: Vec<serde_json::Value> = serde_json::from_str(json_str).unwrap();
+        let last = arr.last().unwrap();
+        assert_eq!(last["action"]["type"], "ignore-previous-rules", "{name}");
+    }
+
+    assert_eq!(matcher.category_of("sub.custom-tracker.example"), Some(BlockCategory::Tracker));
+    assert_eq!(matcher.category_of("imported-ad.example"), Some(BlockCategory::Tracker));
+    assert_eq!(matcher.category_of("manual-block.example"), Some(BlockCategory::Ad));
+    assert_eq!(matcher.category_of("manual-allow.example"), None);
+
+    // Toggles gate engine behavior dynamically.
+    let engine = AdBlockEngine::new(db.clone());
+    engine.set_matcher(matcher);
+    assert_eq!(engine.classify_host("custom-tracker.example"), Some(BlockCategory::Tracker));
+    db.set_setting("tracker_protection", "false").unwrap();
+    assert_eq!(engine.classify_host("custom-tracker.example"), None);
+    assert!(engine.strip_url("https://example.com/?fbclid=123").is_some());
+    db.set_setting("strip_tracking_params", "false").unwrap();
+    assert!(engine.strip_url("https://example.com/?fbclid=123").is_none());
+
+    // Disabling all protection leaves only custom blocks.
+    let off_cfg = ShieldConfig {
+        adblock_enabled: false,
+        tracker_protection: false,
+        cosmetic_filtering: false,
+        shields_off: vec![],
+        custom_blocks: vec!["only-this.example".to_string()],
+        custom_allows: vec![],
+    };
+    let (off_chunks, _) = build_filter_bundle(&dir, &off_cfg, &lists);
+    assert_eq!(off_chunks.len(), 1);
+    assert!(off_chunks[0].0.starts_with("shield-ads-"));
+}

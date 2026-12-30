@@ -718,19 +718,36 @@ fn wire_policies(window: &Rc<Window>, tab: &Rc<Tab>) {
                 if clicked && (control || action.mouse_button() == 2) && util::is_web_url(&uri) {
                     decision.ignore();
                     with(&weak, id, |window, _| {
-                        window.open_tab(&uri, false);
+                        let target = if !window.private {
+                            match window.app.adblock.strip_url(&uri) {
+                                Some(clean) => {
+                                    let _ = window.app.adblock.evaluate_url(&uri);
+                                    clean
+                                }
+                                None => uri.to_string(),
+                            }
+                        } else {
+                            window.app.adblock.strip_url(&uri).unwrap_or_else(|| uri.to_string())
+                        };
+                        window.open_tab(&target, false);
                     });
                     return true;
                 }
-                if clicked && let Some(clean) = adblocker::strip_tracking(&uri) {
-                    decision.ignore();
-                    with(&weak, id, |window, tab| {
-                        if !window.private {
-                            let _ = window.app.adblock.evaluate_url(&uri);
-                        }
-                        tab.view.load_uri(&clean);
-                    });
-                    return true;
+                if clicked {
+                    let stripped = {
+                        weak.upgrade().and_then(|w| {
+                            let clean = w.app.adblock.strip_url(&uri)?;
+                            if !w.private {
+                                let _ = w.app.adblock.evaluate_url(&uri);
+                            }
+                            Some(clean)
+                        })
+                    };
+                    if let Some(clean) = stripped {
+                        decision.ignore();
+                        with(&weak, id, |_, tab| tab.view.load_uri(&clean));
+                        return true;
+                    }
                 }
                 false
             }

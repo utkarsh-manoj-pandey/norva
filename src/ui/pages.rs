@@ -80,6 +80,10 @@ pub struct PageContext<'a> {
     pub shields_off: &'a [String],
     /// Hosts where the user switched JavaScript off.
     pub js_off: &'a [String],
+    /// Whether filter list downloads are currently in flight.
+    pub filter_updating: bool,
+    /// Last filter list update status message.
+    pub filter_status: Option<&'a str>,
 }
 
 impl PageContext<'_> {
@@ -343,8 +347,95 @@ fn passwords() -> String {
         .to_string()
 }
 
+fn shield_toggle(ctx: &PageContext, key: &str, default: bool, label: &str, help: &str) -> String {
+    let checked = if ctx.db.shields.is_enabled(key, default) { " checked" } else { "" };
+    format!(
+        "<label class=\"row\"><div class=\"grow\"><span>{label}</span><span class=\"sub\">{help}</span></div>\
+         <input type=\"checkbox\" name=\"{key}\" data-change=\"shield-toggle\"{checked}></label>"
+    )
+}
+
 fn shields(ctx: &PageContext) -> String {
     let stats = ctx.db.shields.get_stats().unwrap_or_default();
+    let saved = util::human_size((stats.estimated_bandwidth_saved_kb.max(0) as u64) * 1024);
+
+    let switches = format!(
+        "{}{}{}{}{}{}",
+        shield_toggle(ctx, "adblock_enabled", true, "Ad blocking", "Block advertising and cryptominer domains and ad lists"),
+        shield_toggle(ctx, "tracker_protection", true, "Tracker protection", "Block analytics, telemetry and fingerprinting domains"),
+        shield_toggle(ctx, "cosmetic_filtering", true, "Cosmetic filtering", "Hide ad containers and enabled annoyance banners"),
+        shield_toggle(ctx, "strip_tracking_params", true, "Strip tracking parameters", "Remove fbclid, gclid, utm_* and other click tokens (28 total)"),
+        shield_toggle(ctx, "fingerprint_defense", true, "Fingerprint defense", "Add per-session canvas read-back noise and send Global Privacy Control"),
+        shield_toggle(ctx, "auto_update_filters", false, "Auto-update filter lists daily", "Opt-in HTTPS refresh for enabled lists (off by default)"),
+    );
+
+    let lists_html: String = ctx
+        .db
+        .shields
+        .get_filter_lists()
+        .unwrap_or_default()
+        .iter()
+        .map(|l| {
+            let checked = if l.enabled { " checked" } else { "" };
+            let updated = l
+                .last_updated
+                .as_deref()
+                .map(util::local_time)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Built-in baseline only — click Update now".to_string());
+            let rules_label = if l.rule_count > 0 {
+                format!("{} rules · ", l.rule_count)
+            } else {
+                String::new()
+            };
+            let err_label = l
+                .last_error
+                .as_deref()
+                .map(|e| format!(" · error: {e}"))
+                .unwrap_or_default();
+            let remove = if l.url == "local" || l.id.starts_with("custom-") {
+                format!(
+                    "<button data-a=\"filter-delete\" data-list=\"{}\" title=\"Remove list\">✕</button>",
+                    esc(&l.id)
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "<div class=\"row\"><div class=\"grow\"><span>{}</span>\
+                 <span class=\"sub\">{} · {rules_label}{}{err_label}</span></div>\
+                 <input type=\"checkbox\" name=\"{}\" data-change=\"filter-toggle\"{checked}>{remove}</div>",
+                esc(&l.name),
+                esc(&l.category),
+                esc(&updated),
+                esc(&l.id),
+            )
+        })
+        .collect();
+
+    let status_note = ctx
+        .filter_status
+        .map(|s| format!("<p class=\"sub\" style=\"margin-bottom:10px\">{}</p>", esc(s)))
+        .unwrap_or_default();
+    let update_label = if ctx.filter_updating { "Updating…" } else { "Update now" };
+    let update_disabled = if ctx.filter_updating { " disabled" } else { "" };
+
+    let custom_rules: String = ctx
+        .db
+        .shields
+        .get_custom_rules()
+        .unwrap_or_default()
+        .iter()
+        .map(|(domain, action)| {
+            format!(
+                "<div class=\"row\"><div class=\"grow\"><span>{d}</span><span class=\"sub\">{}</span></div>\
+                 <button data-a=\"shield-rule-delete\" data-domain=\"{d}\">Remove</button></div>",
+                esc(action),
+                d = esc(domain),
+            )
+        })
+        .collect();
+
     let off: String = ctx
         .shields_off
         .iter()
@@ -387,12 +478,34 @@ fn shields(ctx: &PageContext) -> String {
          <div class=\"row\"><div class=\"grow\">Ads blocked</div>{}</div>\
          <div class=\"row\"><div class=\"grow\">Trackers blocked</div>{}</div>\
          <div class=\"row\"><div class=\"grow\">Fingerprinting scripts blocked</div>{}</div>\
-         <div class=\"row\"><div class=\"grow\">Tracking parameters removed</div>{}</div></div>\
-         <h2>Sites with shields off</h2>{}<h2>Sites with JavaScript off</h2>{}<h2>Recently blocked</h2>{}",
+         <div class=\"row\"><div class=\"grow\">Cryptominers blocked</div>{}</div>\
+         <div class=\"row\"><div class=\"grow\">Tracking parameters removed</div>{}</div>\
+         <div class=\"row\"><div class=\"grow\">Estimated bandwidth saved</div>{saved}</div></div>\
+         <h2>Protection</h2><div class=\"card\">{switches}</div>\
+         <h2>Filter lists</h2>\
+         <div class=\"tools\">\
+         <button class=\"primary\" data-a=\"filter-update\"{update_disabled}>{update_label}</button>\
+         <button data-a=\"filter-import\">Import local list…</button></div>\
+         {status_note}{}\
+         <form class=\"tools\" data-a=\"filter-add\" style=\"margin-top:10px\">\
+         <input name=\"name\" placeholder=\"List name\" required>\
+         <input name=\"url\" placeholder=\"https://example.com/list.txt\" required>\
+         <select name=\"category\"><option value=\"ad\">Ads</option><option value=\"tracker\">Trackers</option><option value=\"annoyance\">Annoyances</option></select>\
+         <button>Add list</button></form>\
+         <h2>Custom domain rules</h2>\
+         <form class=\"tools\" data-a=\"shield-rule-add\">\
+         <input name=\"domain\" placeholder=\"domain.example\" required>\
+         <select name=\"action\"><option value=\"block\">Block</option><option value=\"allow\">Allow</option></select>\
+         <button>Add rule</button></form>{}\
+         <h2>Sites with shields off</h2>{}<h2>Sites with JavaScript off</h2>{}\
+         <h2>Recently blocked</h2><div class=\"tools\"><button data-a=\"shields-clear-events\">Clear log</button></div>{}",
         stats.total_ads_blocked,
         stats.total_trackers_blocked,
         stats.total_fingerprinters_blocked,
+        stats.total_cryptominers_blocked,
         stats.total_params_stripped,
+        list(lists_html, "No filter lists configured."),
+        list(custom_rules, "No custom domain rules yet."),
         list(off, "Shields are on everywhere."),
         list(scripts, "JavaScript is on everywhere. Switch it off per site from the address bar's lock icon."),
         list(log, "Nothing blocked yet."),
@@ -503,7 +616,14 @@ fn settings(ctx: &PageContext) -> String {
         restore = toggle(ctx, "restore_session", "false", "Reopen tabs on startup", "Pinned tabs are always reopened"),
         bar = toggle(ctx, "bookmarks_bar", "true", "Show bookmarks bar", "Ctrl+Shift+B"),
         https = toggle(ctx, "https_only", "true", "HTTPS-only", "Upgrade every connection; ask before using HTTP"),
-        fingerprint = toggle(ctx, "fingerprint", "true", "Resist fingerprinting", "Adds noise to canvas reads and sends Global Privacy Control"),
+        fingerprint = {
+            let checked = if ctx.db.shields.is_enabled("fingerprint_defense", true) { " checked" } else { "" };
+            format!(
+                "<label class=\"row\"><div class=\"grow\"><span>Resist fingerprinting</span>\
+                 <span class=\"sub\">Adds noise to canvas reads and sends Global Privacy Control</span></div>\
+                 <input type=\"checkbox\" name=\"fingerprint\" data-change=\"pref\"{checked}></label>"
+            )
+        },
         clear_exit = toggle(ctx, "clear_on_exit", "false", "Clear browsing data on quit", "Forget history, cookies and cache every time"),
         proxy = esc(&ctx.pref("proxy", "")),
         version = env!("CARGO_PKG_VERSION"),

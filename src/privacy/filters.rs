@@ -1,15 +1,18 @@
 // ============================================================================
 // NORVA: Native Open-source Rust-based Virtual Access
 // File: src/privacy/filters.rs
-// Description: Compiles WebKit content rules. Matching then happens inside
-//              WebKit's own processes, before a request reaches the network.
-//              The Rust bindings omit this API, hence the FFI.
+// Description: Compiles WebKit content rules into cached binary rule stores.
+//              Matching happens inside WebKit's own processes, before a
+//              request reaches the network.
 // ============================================================================
+
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::ptr;
+use std::rc::Rc;
 
 use gtk::gio::ffi as gio_ffi;
 use gtk::glib::{self, translate::*};
-use std::ffi::CString;
-use std::ptr;
 use webkit2gtk::{UserContentManager, ffi};
 
 /// A compiled rule list.
@@ -66,6 +69,14 @@ unsafe extern "C" fn loaded(
     }
 }
 
+/// Computes the deterministic store key for `(name, rules)`.
+fn store_key(name: &str, rules: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    rules.hash(&mut hasher);
+    format!("{name}-{:016x}", hasher.finish())
+}
+
 /// Reuses the list compiled from identical rules on an earlier launch, which
 /// keeps startup from waiting on the rule compiler.
 pub fn load_or_compile(
@@ -74,20 +85,24 @@ pub fn load_or_compile(
     rules: String,
     done: impl FnOnce(Result<Filter, String>) + 'static,
 ) {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    rules.hash(&mut hasher);
-    let id = format!("{name}-{:016x}", hasher.finish());
-    let (Some(path), Ok(key)) = (dir.to_str().and_then(|d| CString::new(d).ok()), CString::new(id.clone())) else {
+    let id = store_key(name, &rules);
+    load_or_compile_id(dir, &id, rules, done);
+}
+
+fn load_or_compile_id(
+    dir: &std::path::Path,
+    id: &str,
+    rules: String,
+    done: impl FnOnce(Result<Filter, String>) + 'static,
+) {
+    let (Some(path), Ok(key)) = (dir.to_str().and_then(|d| CString::new(d).ok()), CString::new(id)) else {
         return done(Err("invalid filter store path".to_string()));
     };
-    let (dir, prefix) = (dir.to_path_buf(), format!("{name}-"));
+    let dir_buf = dir.to_path_buf();
+    let id_owned = id.to_string();
     let fallback: Box<Done> = Box::new(Box::new(move |result: Result<Filter, String>| match result {
         Ok(filter) => done(Ok(filter)),
-        Err(_) => {
-            remove_stale(&dir, &prefix);
-            compile(&dir, &id, rules, done);
-        }
+        Err(_) => compile(&dir_buf, &id_owned, rules, done),
     }));
     // SAFETY: the store is kept alive by the pending operation; `loaded`
     // reclaims `fallback`.
@@ -104,10 +119,59 @@ pub fn load_or_compile(
     }
 }
 
-/// Deletes lists compiled from rules that are no longer current.
-fn remove_stale(dir: &std::path::Path, prefix: &str) {
+/// Compiles/loads a batch of named rule chunks and removes any stale compiled
+/// blobs matching `prefix` that are not part of the new batch.
+pub fn load_or_compile_many(
+    dir: &std::path::Path,
+    prefix: &str,
+    entries: Vec<(String, String)>,
+    done: impl FnOnce(Vec<Filter>, Vec<String>) + 'static,
+) {
+    let keep: HashSet<String> = entries
+        .iter()
+        .map(|(name, rules)| store_key(name, rules))
+        .collect();
+    let keyed: Vec<(String, String)> = entries
+        .into_iter()
+        .map(|(name, rules)| (store_key(&name, &rules), rules))
+        .collect();
+    remove_stale_except(dir, prefix, &keep);
+
+    let dir = dir.to_path_buf();
+    let done = Rc::new(std::cell::RefCell::new(Some(done)));
+    compile_seq(dir, keyed, Vec::new(), Vec::new(), done);
+}
+
+fn compile_seq(
+    dir: std::path::PathBuf,
+    mut remaining: Vec<(String, String)>,
+    mut filters: Vec<Filter>,
+    mut errors: Vec<String>,
+    done: Rc<std::cell::RefCell<Option<impl FnOnce(Vec<Filter>, Vec<String>) + 'static>>>,
+) {
+    if remaining.is_empty() {
+        if let Some(cb) = done.borrow_mut().take() {
+            cb(filters, errors);
+        }
+        return;
+    }
+    let (id, rules) = remaining.remove(0);
+    let label = id.clone();
+    let dir_next = dir.clone();
+    load_or_compile_id(&dir, &id, rules, move |result| {
+        match result {
+            Ok(filter) => filters.push(filter),
+            Err(err) => errors.push(format!("{label}: {err}")),
+        }
+        compile_seq(dir_next, remaining, filters, errors, done);
+    });
+}
+
+/// Deletes compiled files matching `prefix` whose names are not in `keep`.
+fn remove_stale_except(dir: &std::path::Path, prefix: &str, keep: &HashSet<String>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().contains(prefix) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_file() && name.starts_with(prefix) && !keep.contains(&name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

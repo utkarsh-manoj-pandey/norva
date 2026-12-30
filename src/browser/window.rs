@@ -1212,7 +1212,7 @@ impl Window {
     /// Loads a resolved URL in the current tab.
     pub fn navigate(&self, url: &str) {
         let Some(tab) = self.active_tab() else { return };
-        let clean = crate::privacy::adblocker::strip_tracking(url);
+        let clean = self.app.adblock.strip_url(url);
         if clean.is_some() && !self.private {
             let _ = self.app.adblock.evaluate_url(url);
         }
