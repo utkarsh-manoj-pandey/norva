@@ -7,7 +7,7 @@
 // ============================================================================
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::rc::Rc;
 use gtk::gio::prelude::InputStreamExt;
 use gtk::gio;
 use gtk::glib;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soup::prelude::*;
 use url::Url;
@@ -29,6 +30,11 @@ pub const MAX_LIST_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_RULES_PER_FILTER: usize = 40_000;
 /// Maximum rules kept from any single list so memory and compile time stay bounded.
 const MAX_RULES_PER_LIST: usize = 120_000;
+/// Maximum shared list-exception rules duplicated into every chunk tail so each
+/// chunk always retains ample capacity for blocking rules.
+pub const MAX_LIST_TAIL_RULES: usize = 15_000;
+/// Maximum domains packed into a single `if-domain` trigger array.
+pub const MAX_DOMAINS_PER_IF_RULE: usize = 500;
 /// Maximum selectors batched into a single global `css-display-none` rule.
 const COSMETIC_BATCH_SIZE: usize = 200;
 /// Maximum redirects followed when fetching a subscription.
@@ -40,25 +46,52 @@ const READ_CHUNK_SIZE: usize = 64 * 1024;
 pub struct ParsedList {
     pub network_rules: Vec<Value>,
     pub exception_rules: Vec<Value>,
+    pub doc_exception_domains: Vec<String>,
+    pub exception_domains: Vec<String>,
     pub global_cosmetic: Vec<String>,
     pub domain_cosmetic: Vec<(Vec<String>, String)>,
+    pub global_cosmetic_exceptions: Vec<String>,
+    pub domain_cosmetic_exceptions: Vec<(Vec<String>, String)>,
     pub domains: Vec<String>,
     pub total_rules: usize,
 }
 
-/// Fast in-memory host matcher used for Rust-side subresource classification
-/// without serializing tens of thousands of domains into page scripts.
+/// Serialized representation of [`DomainMatcher`] stored in the bundle manifest
+/// so startup avoids re-parsing raw filter lists.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct CompactMatcher {
+    pub ads: Vec<String>,
+    pub trackers: Vec<String>,
+    pub fingerprinters: Vec<String>,
+    pub miners: Vec<String>,
+    pub custom_blocks: Vec<String>,
+    pub list_allows: Vec<String>,
+    pub doc_allows: Vec<String>,
+    pub custom_allows: Vec<String>,
+    pub shields_off: Vec<String>,
+}
+
+/// Fast in-memory host matcher mirroring WebKit rule precedence:
+/// `custom_allows` / `shields_off` > `custom_blocks` > `list_allows` / `doc_allows` > blocked.
 #[derive(Debug, Default)]
 pub struct DomainMatcher {
     domains: HashMap<String, BlockCategory>,
-    allows: HashSet<String>,
+    custom_blocks: HashSet<String>,
+    list_allows: HashSet<String>,
+    doc_allows: HashSet<String>,
+    custom_allows: HashSet<String>,
+    shields_off: HashSet<String>,
 }
 
 impl DomainMatcher {
     pub fn new(allows: impl IntoIterator<Item = String>) -> Self {
         Self {
             domains: HashMap::new(),
-            allows: allows.into_iter().map(|d| d.to_ascii_lowercase()).collect(),
+            custom_blocks: HashSet::new(),
+            list_allows: HashSet::new(),
+            doc_allows: HashSet::new(),
+            custom_allows: allows.into_iter().map(|d| d.to_ascii_lowercase()).collect(),
+            shields_off: HashSet::new(),
         }
     }
 
@@ -66,11 +99,28 @@ impl DomainMatcher {
         self.domains.entry(domain.to_ascii_lowercase()).or_insert(category);
     }
 
-    pub fn is_allowed(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        let mut current = host.as_str();
+    pub fn insert_custom_block(&mut self, domain: &str) {
+        let norm = domain.to_ascii_lowercase();
+        self.custom_blocks.insert(norm.clone());
+        self.domains.entry(norm).or_insert(BlockCategory::Ad);
+    }
+
+    pub fn insert_list_allow(&mut self, domain: &str) {
+        self.list_allows.insert(domain.to_ascii_lowercase());
+    }
+
+    pub fn insert_doc_allow(&mut self, domain: &str) {
+        self.doc_allows.insert(domain.to_ascii_lowercase());
+    }
+
+    pub fn insert_shields_off(&mut self, domain: &str) {
+        self.shields_off.insert(domain.to_ascii_lowercase());
+    }
+
+    fn matches_set(set: &HashSet<String>, host: &str) -> bool {
+        let mut current = host;
         loop {
-            if self.allows.contains(current) {
+            if set.contains(current) {
                 return true;
             }
             match current.split_once('.') {
@@ -80,10 +130,51 @@ impl DomainMatcher {
         }
     }
 
-    /// Returns the category matching `host` or any parent domain, unless allowlisted.
+    pub fn is_custom_allowed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        Self::matches_set(&self.custom_allows, &host)
+    }
+
+    pub fn is_custom_blocked(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        Self::matches_set(&self.custom_blocks, &host)
+    }
+
+    pub fn is_doc_allowed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        Self::matches_set(&self.doc_allows, &host)
+    }
+
+    pub fn is_shields_off(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        Self::matches_set(&self.shields_off, &host)
+    }
+
+    /// True if `host` is exempted by either a user custom allow or a list `@@||host^` rule.
+    pub fn is_allowed(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        Self::matches_set(&self.custom_allows, &host) || Self::matches_set(&self.list_allows, &host)
+    }
+
+    /// True if filtering is disabled on pages served from `page_host`.
+    pub fn is_page_exempt(&self, page_host: &str) -> bool {
+        let host = page_host.to_ascii_lowercase();
+        Self::matches_set(&self.shields_off, &host)
+            || Self::matches_set(&self.custom_allows, &host)
+            || Self::matches_set(&self.doc_allows, &host)
+    }
+
+    /// Returns the category matching `host` or any parent domain, honoring
+    /// `custom_allows` > `custom_blocks` > `list_allows` > blocked domains.
     pub fn category_of(&self, host: &str) -> Option<BlockCategory> {
         let host = host.to_ascii_lowercase();
-        if self.is_allowed(&host) {
+        if Self::matches_set(&self.custom_allows, &host) {
+            return None;
+        }
+        if Self::matches_set(&self.custom_blocks, &host) {
+            return Some(BlockCategory::Ad);
+        }
+        if Self::matches_set(&self.list_allows, &host) {
             return None;
         }
         let mut current = host.as_str();
@@ -95,6 +186,67 @@ impl DomainMatcher {
         }
     }
 
+    /// Compact sorted snapshot suitable for persisting inside `manifest.json`.
+    pub fn to_compact(&self) -> CompactMatcher {
+        let mut out = CompactMatcher::default();
+        for (domain, category) in &self.domains {
+            if self.custom_blocks.contains(domain) {
+                continue;
+            }
+            match category {
+                BlockCategory::Ad => out.ads.push(domain.clone()),
+                BlockCategory::Tracker => out.trackers.push(domain.clone()),
+                BlockCategory::Fingerprinter => out.fingerprinters.push(domain.clone()),
+                BlockCategory::Cryptominer => out.miners.push(domain.clone()),
+                BlockCategory::TrackingParam => {}
+            }
+        }
+        let sorted = |set: &HashSet<String>| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        };
+        out.custom_blocks = sorted(&self.custom_blocks);
+        out.list_allows = sorted(&self.list_allows);
+        out.doc_allows = sorted(&self.doc_allows);
+        out.custom_allows = sorted(&self.custom_allows);
+        out.shields_off = sorted(&self.shields_off);
+        out.ads.sort();
+        out.trackers.sort();
+        out.fingerprinters.sort();
+        out.miners.sort();
+        out
+    }
+
+    pub fn from_compact(compact: CompactMatcher) -> Self {
+        let mut matcher = Self::new(compact.custom_allows);
+        for d in compact.ads {
+            matcher.insert(&d, BlockCategory::Ad);
+        }
+        for d in compact.trackers {
+            matcher.insert(&d, BlockCategory::Tracker);
+        }
+        for d in compact.fingerprinters {
+            matcher.insert(&d, BlockCategory::Fingerprinter);
+        }
+        for d in compact.miners {
+            matcher.insert(&d, BlockCategory::Cryptominer);
+        }
+        for d in compact.custom_blocks {
+            matcher.insert_custom_block(&d);
+        }
+        for d in compact.list_allows {
+            matcher.insert_list_allow(&d);
+        }
+        for d in compact.doc_allows {
+            matcher.insert_doc_allow(&d);
+        }
+        for d in compact.shields_off {
+            matcher.insert_shields_off(&d);
+        }
+        matcher
+    }
+
     pub fn len(&self) -> usize {
         self.domains.len()
     }
@@ -102,6 +254,38 @@ impl DomainMatcher {
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
     }
+}
+
+/// Deterministic 128-bit FNV-1a digest formatted as lowercase hex (32 chars).
+/// Used for content-filter cache keys and bundle manifests without adding crates.
+pub(crate) fn fnv1a_128_hex(data: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000_000000000000013b;
+    let mut hash = OFFSET;
+    for &b in data {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+/// True when `host` equals `domain` or is a subdomain of it.
+pub(crate) fn matches_domain(host: &str, domain: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.trim_start_matches('*').trim_start_matches('.').to_ascii_lowercase();
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// Conservative first-party check: true if `host` and `page` are identical or one
+/// is a subdomain of the other.
+pub(crate) fn is_same_host_or_subdomain(host: &str, page: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let page = page.to_ascii_lowercase();
+    !host.is_empty()
+        && !page.is_empty()
+        && (host == page
+            || host.ends_with(&format!(".{page}"))
+            || page.ends_with(&format!(".{host}")))
 }
 
 /// Returns the subdirectory holding cached raw filter list files.
@@ -219,14 +403,54 @@ pub fn parse(content: &str, include_cosmetic: bool) -> ParsedList {
         if line.is_empty()
             || line.starts_with('!')
             || line.starts_with('[')
-            || (line.starts_with('#') && !line.starts_with("##"))
+            || (line.starts_with('#') && !line.starts_with("##") && !line.starts_with("#@#"))
         {
             continue;
         }
 
-        // Cosmetic rules (element hiding) — skip exceptions (`#@#`), extended (`#?#`), scriptlets (`#+js`), HTML (`##^`).
+        // Cosmetic exception rules (`#@#`): override matching global or scoped `##` rules.
+        if let Some(pos) = line.find("#@#") {
+            if !include_cosmetic || line.contains("#?#") || line.contains("#@?#") || line.contains("#+js") || line.contains("#$#") || line.contains("#%#") {
+                continue;
+            }
+            let (domains_part, selector) = line.split_at(pos);
+            let selector = selector[3..].trim();
+            if selector.starts_with('^') || !is_safe_css_selector(selector) {
+                continue;
+            }
+            if domains_part.is_empty() {
+                let key = format!("#@#{selector}");
+                if seen_cosmetic.insert(key) {
+                    out.global_cosmetic_exceptions.push(selector.to_string());
+                    out.total_rules += 1;
+                }
+            } else {
+                let mut pos_domains = Vec::new();
+                let mut ok = true;
+                for d in domains_part.split(',') {
+                    if d.starts_with('~') {
+                        ok = false;
+                        break;
+                    }
+                    match normalize_domain(d) {
+                        Some(norm) => pos_domains.push(format!("*{norm}")),
+                        None => ok = false,
+                    }
+                }
+                if ok && !pos_domains.is_empty() {
+                    let key = format!("{domains_part}#@#{selector}");
+                    if seen_cosmetic.insert(key) {
+                        out.domain_cosmetic_exceptions.push((pos_domains, selector.to_string()));
+                        out.total_rules += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Cosmetic rules (element hiding) — skip extended (`#?#`), scriptlets (`#+js`), HTML (`##^`).
         if let Some(pos) = line.find("##") {
-            if !include_cosmetic || line.contains("#@#") || line.contains("#?#") || line.contains("#+js") {
+            if !include_cosmetic || line.contains("#?#") || line.contains("#+js") || line.contains("#$#") || line.contains("#%#") {
                 continue;
             }
             let (domains_part, selector) = line.split_at(pos);
@@ -274,7 +498,7 @@ pub fn parse(content: &str, include_cosmetic: bool) -> ParsedList {
             }
             continue;
         }
-        if line.contains("#@#") || line.contains("#?#") || line.contains("#$#") || line.contains("#+js") {
+        if line.contains("#?#") || line.contains("#$#") || line.contains("#+js") || line.contains("#%#") {
             continue;
         }
 
@@ -327,25 +551,47 @@ pub fn parse(content: &str, include_cosmetic: bool) -> ParsedList {
             Some((p, o)) => (p, Some(o)),
             None => (body, None),
         };
-        if let Some((rule, matched_domain)) = compile_network_rule(pattern, options, is_exception) {
-            let dedup = rule.to_string();
-            if seen_rules.insert(dedup) {
-                if is_exception {
-                    out.exception_rules.push(rule);
-                } else {
-                    if let Some(d) = matched_domain
-                        && seen_domains.insert(d.clone())
-                    {
-                        out.domains.push(d);
+        if let Some(compiled) = compile_network_rule(pattern, options, is_exception) {
+            match compiled {
+                CompiledNetworkRule::DocAllow(domain) => {
+                    if seen_rules.insert(format!("doc:{domain}")) {
+                        out.doc_exception_domains.push(domain);
+                        out.total_rules += 1;
                     }
-                    out.network_rules.push(rule);
                 }
-                out.total_rules += 1;
+                CompiledNetworkRule::DomainAllow(domain) => {
+                    if seen_rules.insert(format!("allow:{domain}")) {
+                        out.exception_domains.push(domain);
+                        out.total_rules += 1;
+                    }
+                }
+                CompiledNetworkRule::Rule { rule, matcher_domain } => {
+                    let dedup = rule.to_string();
+                    if seen_rules.insert(dedup) {
+                        if is_exception {
+                            out.exception_rules.push(rule);
+                        } else {
+                            if let Some(d) = matcher_domain
+                                && seen_domains.insert(d.clone())
+                            {
+                                out.domains.push(d);
+                            }
+                            out.network_rules.push(rule);
+                        }
+                        out.total_rules += 1;
+                    }
+                }
             }
         }
     }
 
     out
+}
+
+enum CompiledNetworkRule {
+    Rule { rule: Value, matcher_domain: Option<String> },
+    DocAllow(String),
+    DomainAllow(String),
 }
 
 fn parse_hosts_line(line: &str) -> Option<String> {
@@ -359,7 +605,7 @@ fn parse_hosts_line(line: &str) -> Option<String> {
     normalize_domain(host)
 }
 
-fn compile_network_rule(pattern: &str, options: Option<&str>, is_exception: bool) -> Option<(Value, Option<String>)> {
+fn compile_network_rule(pattern: &str, options: Option<&str>, is_exception: bool) -> Option<CompiledNetworkRule> {
     if !pattern.is_ascii() || options.is_some_and(|o| !o.is_ascii()) {
         return None;
     }
@@ -473,19 +719,26 @@ fn compile_network_rule(pattern: &str, options: Option<&str>, is_exception: bool
         trigger.insert("resource-type".into(), json!(resource_types));
     }
     if whole_domain_only && is_exception {
-        if let Some(d) = &pure_domain {
-            // `@@||example.com^$document` exempts the page itself and its subresources.
-            return Some((
-                json!({
-                    "trigger": {
-                        "url-filter": ".*",
-                        "if-domain": [format!("*{d}")],
-                    },
-                    "action": { "type": "ignore-previous-rules" },
-                }),
-                None,
-            ));
+        if let Some(d) = &pure_domain
+            && load_type.is_none()
+            && if_domains.is_empty()
+            && unless_domains.is_empty()
+            && resource_types.len() == 1
+        {
+            // `@@||example.com^$document` compacts with all other document exemptions.
+            return Some(CompiledNetworkRule::DocAllow(d.clone()));
         }
+        return None;
+    }
+    if is_exception
+        && load_type.is_none()
+        && resource_types.is_empty()
+        && if_domains.is_empty()
+        && unless_domains.is_empty()
+        && !match_case
+        && let Some(d) = pure_domain
+    {
+        return Some(CompiledNetworkRule::DomainAllow(d));
     }
     if !if_domains.is_empty() {
         trigger.insert("if-domain".into(), json!(if_domains));
@@ -505,13 +758,13 @@ fn compile_network_rule(pattern: &str, options: Option<&str>, is_exception: bool
         None
     };
 
-    Some((
-        json!({
+    Some(CompiledNetworkRule::Rule {
+        rule: json!({
             "trigger": Value::Object(trigger),
             "action": { "type": action_type },
         }),
         matcher_domain,
-    ))
+    })
 }
 
 fn push_unique(list: &mut Vec<&'static str>, item: &'static str) {
@@ -604,28 +857,116 @@ fn is_safe_css_selector(selector: &str) -> bool {
     quote.is_none() && parens == 0 && brackets == 0 && !escaped
 }
 
+/// Packs normalized domains into compact `if-domain` `ignore-previous-rules`
+/// triggers (up to [`MAX_DOMAINS_PER_IF_RULE`] domains per rule).
+pub fn compact_if_domain_ignore_rules(domains: impl IntoIterator<Item = String>) -> Vec<Value> {
+    let unique: BTreeSet<String> = domains
+        .into_iter()
+        .filter_map(|d| normalize_domain(&d).map(|norm| format!("*{norm}")))
+        .collect();
+    if unique.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<String> = unique.into_iter().collect();
+    list.chunks(MAX_DOMAINS_PER_IF_RULE)
+        .map(|slice| {
+            json!({
+                "trigger": { "url-filter": ".*", "if-domain": slice },
+                "action": { "type": "ignore-previous-rules" },
+            })
+        })
+        .collect()
+}
+
 /// Turns a parsed list's cosmetic selectors into WebKit `css-display-none` rules.
 pub fn cosmetic_rules(global: &[String], scoped: &[(Vec<String>, String)]) -> Vec<Value> {
+    cosmetic_rules_with_exceptions(global, scoped, &[], &[])
+}
+
+/// Turns cosmetic selectors and `#@#` exceptions into WebKit `css-display-none`
+/// rules. Global selectors with domain exemptions are emitted individually with
+/// `unless-domain` so exemptions never disable unrelated cosmetic rules on a site.
+pub fn cosmetic_rules_with_exceptions(
+    global: &[String],
+    scoped: &[(Vec<String>, String)],
+    global_exceptions: &[String],
+    domain_exceptions: &[(Vec<String>, String)],
+) -> Vec<Value> {
+    let global_excl: HashSet<&str> = global_exceptions.iter().map(String::as_str).collect();
+    let mut excl_by_selector: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for (domains, selector) in domain_exceptions {
+        let entry = excl_by_selector.entry(selector.as_str()).or_default();
+        for d in domains {
+            if let Some(norm) = normalize_domain(d.trim_start_matches('*')) {
+                entry.insert(format!("*{norm}"));
+            }
+        }
+    }
+
     let mut rules = Vec::new();
-    for chunk in global.chunks(COSMETIC_BATCH_SIZE) {
+    let mut plain_global: Vec<String> = Vec::new();
+    let mut seen_global: HashSet<&str> = HashSet::new();
+
+    for selector in global {
+        let sel = selector.as_str();
+        if global_excl.contains(sel) || !seen_global.insert(sel) {
+            continue;
+        }
+        if let Some(excluded) = excl_by_selector.get(sel)
+            && !excluded.is_empty()
+        {
+            let unless: Vec<String> = excluded.iter().cloned().collect();
+            rules.push(json!({
+                "trigger": { "url-filter": ".*", "unless-domain": unless },
+                "action": { "type": "css-display-none", "selector": sel },
+            }));
+        } else {
+            plain_global.push(selector.clone());
+        }
+    }
+
+    for chunk in plain_global.chunks(COSMETIC_BATCH_SIZE) {
         rules.push(json!({
             "trigger": { "url-filter": ".*" },
             "action": { "type": "css-display-none", "selector": chunk.join(", ") },
         }));
     }
+
     for (domains, selector) in scoped {
+        let sel = selector.as_str();
+        if global_excl.contains(sel) {
+            continue;
+        }
+        let extra_excl = excl_by_selector.get(sel);
         let negated = domains.iter().all(|d| d.starts_with('~'));
         if negated {
-            let clean: Vec<String> = domains.iter().map(|d| d[1..].to_string()).collect();
-            rules.push(json!({
-                "trigger": { "url-filter": ".*", "unless-domain": clean },
-                "action": { "type": "css-display-none", "selector": selector },
-            }));
+            let mut unless: BTreeSet<String> = domains.iter().map(|d| d[1..].to_string()).collect();
+            if let Some(extra) = extra_excl {
+                unless.extend(extra.iter().cloned());
+            }
+            if !unless.is_empty() {
+                let clean: Vec<String> = unless.into_iter().collect();
+                rules.push(json!({
+                    "trigger": { "url-filter": ".*", "unless-domain": clean },
+                    "action": { "type": "css-display-none", "selector": selector },
+                }));
+            }
         } else {
-            rules.push(json!({
-                "trigger": { "url-filter": ".*", "if-domain": domains },
-                "action": { "type": "css-display-none", "selector": selector },
-            }));
+            let kept: Vec<String> = domains
+                .iter()
+                .filter(|d| {
+                    let Some(extra) = extra_excl else { return true };
+                    let host = d.trim_start_matches('*');
+                    !extra.iter().any(|ex| matches_domain(host, ex))
+                })
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                rules.push(json!({
+                    "trigger": { "url-filter": ".*", "if-domain": kept },
+                    "action": { "type": "css-display-none", "selector": selector },
+                }));
+            }
         }
     }
     rules
@@ -663,6 +1004,18 @@ pub fn load_cached(filter_dir: &Path, entry: &FilterListEntry, include_cosmetic:
     Some(parse(&content, include_cosmetic))
 }
 
+/// Atomically writes a private (`0600`) file inside an existing directory.
+pub(crate) fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = target.with_extension(format!(
+        "{}.tmp",
+        target.extension().and_then(|s| s.to_str()).unwrap_or("dat")
+    ));
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, target).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Writes filter list text atomically with `0600` permissions.
 pub fn write_cached(filter_dir: &Path, id: &str, content: &str) -> Result<PathBuf, String> {
     if !is_valid_list_id(id) {
@@ -670,10 +1023,7 @@ pub fn write_cached(filter_dir: &Path, id: &str, content: &str) -> Result<PathBu
     }
     let dir = ensure_lists_dir(filter_dir);
     let target = dir.join(format!("{id}.txt"));
-    let tmp = dir.join(format!("{id}.txt.tmp"));
-    fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+    write_private_atomic(&target, content.as_bytes())?;
     Ok(target)
 }
 

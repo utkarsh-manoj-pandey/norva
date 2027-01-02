@@ -6,14 +6,22 @@
 //              combining built-in rules with updatable filter lists.
 // ============================================================================
 
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::filter_lists::{self, DomainMatcher};
+use super::filter_lists::{self, CompactMatcher, DomainMatcher};
 use crate::db::shields_db::{BlockCategory, FilterListEntry, ShieldsDatabase};
+
+/// Bump whenever compiled bundle layout or parser semantics change so stale
+/// manifests are rebuilt automatically.
+const BUNDLE_FORMAT_VERSION: u32 = 2;
+const MANIFEST_FILE: &str = "manifest.json";
 
 /// Outcome of evaluating a destination URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,13 +172,16 @@ pub fn build_filter_bundle(
     let mut matcher = DomainMatcher::new(config.custom_allows.clone());
 
     let mut ad_rules: Vec<Value> = Vec::new();
-    let mut ad_exceptions: Vec<Value> = Vec::new();
     let mut tracker_rules: Vec<Value> = Vec::new();
-    let mut tracker_exceptions: Vec<Value> = Vec::new();
     let mut annoyance_rules: Vec<Value> = Vec::new();
-    let mut annoyance_exceptions: Vec<Value> = Vec::new();
+    let mut doc_exceptions: BTreeSet<String> = BTreeSet::new();
+    let mut allow_domains: BTreeSet<String> = BTreeSet::new();
+    let mut shared_exceptions: Vec<Value> = Vec::new();
+    let mut seen_exceptions: HashSet<String> = HashSet::new();
     let mut global_cosmetic: Vec<String> = Vec::new();
     let mut scoped_cosmetic: Vec<(Vec<String>, String)> = Vec::new();
+    let mut global_cosmetic_exceptions: Vec<String> = Vec::new();
+    let mut domain_cosmetic_exceptions: Vec<(Vec<String>, String)> = Vec::new();
 
     if config.adblock_enabled {
         for &d in ADS {
@@ -215,36 +226,84 @@ pub fn build_filter_bundle(
         for d in parsed.domains {
             matcher.insert(&d, cat);
         }
-        if config.cosmetic_filtering && (!parsed.global_cosmetic.is_empty() || !parsed.domain_cosmetic.is_empty()) {
-            loaded_any_cosmetic = true;
-            global_cosmetic.extend(parsed.global_cosmetic);
-            scoped_cosmetic.extend(parsed.domain_cosmetic);
+        for d in parsed.doc_exception_domains {
+            matcher.insert_doc_allow(&d);
+            doc_exceptions.insert(d);
+        }
+        for d in parsed.exception_domains {
+            matcher.insert_list_allow(&d);
+            allow_domains.insert(d);
+        }
+        for rule in parsed.exception_rules {
+            let key = rule.to_string();
+            if seen_exceptions.insert(key) {
+                shared_exceptions.push(rule);
+            }
+        }
+        if config.cosmetic_filtering {
+            if !parsed.global_cosmetic.is_empty() || !parsed.domain_cosmetic.is_empty() {
+                loaded_any_cosmetic = true;
+                global_cosmetic.extend(parsed.global_cosmetic);
+                scoped_cosmetic.extend(parsed.domain_cosmetic);
+            }
+            global_cosmetic_exceptions.extend(parsed.global_cosmetic_exceptions);
+            domain_cosmetic_exceptions.extend(parsed.domain_cosmetic_exceptions);
         }
         match entry.category.as_str() {
-            "tracker" => {
-                tracker_rules.extend(parsed.network_rules);
-                tracker_exceptions.extend(parsed.exception_rules);
-            }
-            "annoyance" => {
-                annoyance_rules.extend(parsed.network_rules);
-                annoyance_exceptions.extend(parsed.exception_rules);
-            }
-            _ => {
-                ad_rules.extend(parsed.network_rules);
-                ad_exceptions.extend(parsed.exception_rules);
-            }
+            "tracker" => tracker_rules.extend(parsed.network_rules),
+            "annoyance" => annoyance_rules.extend(parsed.network_rules),
+            _ => ad_rules.extend(parsed.network_rules),
         }
     }
 
     for d in &config.custom_blocks {
         if let Some(norm) = filter_lists::normalize_domain(d) {
-            matcher.insert(&norm, BlockCategory::Ad);
+            matcher.insert_custom_block(&norm);
+        }
+    }
+    for d in &config.shields_off {
+        if let Some(norm) = filter_lists::normalize_domain(d) {
+            matcher.insert_shields_off(&norm);
         }
     }
 
-    // Build shared tail rules appended to every compiled filter object so
-    // WebKit's per-filter `ignore-previous-rules` always honors user overrides.
-    let mut override_tail: Vec<Value> = Vec::new();
+    // Build shared tail slices appended to EVERY compiled filter chunk so
+    // WebKit's per-filter `ignore-previous-rules` holds across chunk boundaries.
+    // Precedence inside every chunk:
+    //   block rules < list `@@` exceptions < custom blocks < custom allows < shields_off
+    let doc_exception_rules = filter_lists::compact_if_domain_ignore_rules(doc_exceptions);
+    let mut list_tail: Vec<Value> = Vec::new();
+    let mut dropped_exceptions = 0usize;
+    let mut push_budgeted = |rule: Value| {
+        if list_tail.len() < filter_lists::MAX_LIST_TAIL_RULES {
+            list_tail.push(rule);
+        } else {
+            dropped_exceptions += 1;
+        }
+    };
+    for rule in doc_exception_rules.iter().cloned() {
+        push_budgeted(rule);
+    }
+    for d in &allow_domains {
+        push_budgeted(json!({
+            "trigger": { "url-filter": filter_lists::domain_regex(d) },
+            "action": { "type": "ignore-previous-rules" },
+        }));
+    }
+    for rule in shared_exceptions {
+        push_budgeted(rule);
+    }
+    if dropped_exceptions > 0 {
+        eprintln!(
+            "norva: capped shared exception tail at {} rules ({dropped_exceptions} omitted)",
+            filter_lists::MAX_LIST_TAIL_RULES
+        );
+    }
+
+    let mut cosmetic_list_tail: Vec<Value> = doc_exception_rules;
+    cosmetic_list_tail.truncate(filter_lists::MAX_LIST_TAIL_RULES);
+
+    let mut user_override_tail: Vec<Value> = Vec::new();
     if !config.custom_allows.is_empty() {
         let patterns: Vec<String> = config
             .custom_allows
@@ -253,38 +312,38 @@ pub fn build_filter_bundle(
             .collect();
         for d in &patterns {
             // Allow requests to this domain itself, and disable filtering when visiting it.
-            override_tail.push(json!({
+            user_override_tail.push(json!({
                 "trigger": { "url-filter": filter_lists::domain_regex(d) },
                 "action": { "type": "ignore-previous-rules" },
             }));
         }
-        if !patterns.is_empty() {
-            let if_domains: Vec<String> = patterns.iter().map(|d| format!("*{d}")).collect();
-            override_tail.push(json!({
-                "trigger": { "url-filter": ".*", "if-domain": if_domains },
+        user_override_tail.extend(filter_lists::compact_if_domain_ignore_rules(patterns));
+    }
+    if !config.shields_off.is_empty() {
+        let normalized: Vec<String> = config
+            .shields_off
+            .iter()
+            .filter_map(|s| filter_lists::normalize_domain(s))
+            .collect();
+        if !normalized.is_empty() {
+            user_override_tail.extend(filter_lists::compact_if_domain_ignore_rules(normalized));
+        } else {
+            let domains: Vec<String> = config.shields_off.iter().map(|s| format!("*{s}")).collect();
+            user_override_tail.push(json!({
+                "trigger": { "url-filter": ".*", "if-domain": domains },
                 "action": { "type": "ignore-previous-rules" },
             }));
         }
     }
-    if !config.shields_off.is_empty() {
-        let domains: Vec<String> = config.shields_off.iter().map(|s| format!("*{s}")).collect();
-        override_tail.push(json!({
-            "trigger": { "url-filter": ".*", "if-domain": domains },
-            "action": { "type": "ignore-previous-rules" },
-        }));
-    }
 
-    let mut chunks: Vec<(String, String)> = Vec::new();
-    let mut push_group = |prefix: &str, mut rules: Vec<Value>, exceptions: Vec<Value>, extra_after: Vec<Value>| {
-        if rules.is_empty() && extra_after.is_empty() {
-            return;
-        }
-        rules.extend(exceptions);
-        rules.extend(extra_after);
-        for (idx, json) in filter_lists::pack_chunks(rules, &override_tail).into_iter().enumerate() {
-            chunks.push((format!("shield-{prefix}-{idx}"), json));
-        }
-    };
+    let mut network_tail: Vec<Value> = Vec::with_capacity(list_tail.len() + user_override_tail.len());
+    network_tail.extend_from_slice(&list_tail);
+    network_tail.extend_from_slice(&user_override_tail);
+
+    let mut cosmetic_tail: Vec<Value> =
+        Vec::with_capacity(cosmetic_list_tail.len() + user_override_tail.len());
+    cosmetic_tail.extend_from_slice(&cosmetic_list_tail);
+    cosmetic_tail.extend_from_slice(&user_override_tail);
 
     // Custom block rules apply to both first-party and third-party requests and sit
     // after list `@@` exceptions (but before user `custom_allows` and `shields_off`).
@@ -300,9 +359,29 @@ pub fn build_filter_bundle(
         })
         .collect();
 
-    push_group("ads", ad_rules, ad_exceptions, custom_block_rules);
-    push_group("trackers", tracker_rules, tracker_exceptions, Vec::new());
-    push_group("annoyances", annoyance_rules, annoyance_exceptions, Vec::new());
+    let mut chunks: Vec<(String, String)> = Vec::new();
+    let mut push_group = |prefix: &str, rules: Vec<Value>, tail: &[Value]| {
+        if rules.is_empty() {
+            return;
+        }
+        for (idx, json) in filter_lists::pack_chunks(rules, tail).into_iter().enumerate() {
+            chunks.push((format!("shield-{prefix}-{idx}"), json));
+        }
+    };
+
+    if !ad_rules.is_empty() {
+        let mut ads_tail = Vec::with_capacity(
+            list_tail.len() + custom_block_rules.len() + user_override_tail.len(),
+        );
+        ads_tail.extend_from_slice(&list_tail);
+        ads_tail.extend_from_slice(&custom_block_rules);
+        ads_tail.extend_from_slice(&user_override_tail);
+        push_group("ads", ad_rules, &ads_tail);
+    } else if !custom_block_rules.is_empty() {
+        push_group("ads", custom_block_rules, &user_override_tail);
+    }
+    push_group("trackers", tracker_rules, &network_tail);
+    push_group("annoyances", annoyance_rules, &network_tail);
 
     if config.cosmetic_filtering {
         let mut cosmetic = Vec::new();
@@ -312,13 +391,117 @@ pub fn build_filter_bundle(
                 "action": { "type": "css-display-none", "selector": COSMETIC },
             }));
         }
-        cosmetic.extend(filter_lists::cosmetic_rules(&global_cosmetic, &scoped_cosmetic));
-        for (idx, json) in filter_lists::pack_chunks(cosmetic, &override_tail).into_iter().enumerate() {
+        cosmetic.extend(filter_lists::cosmetic_rules_with_exceptions(
+            &global_cosmetic,
+            &scoped_cosmetic,
+            &global_cosmetic_exceptions,
+            &domain_cosmetic_exceptions,
+        ));
+        for (idx, json) in filter_lists::pack_chunks(cosmetic, &cosmetic_tail).into_iter().enumerate() {
             chunks.push((format!("shield-cosmetic-{idx}"), json));
         }
     }
 
     (chunks, matcher)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BundleManifest {
+    version: u32,
+    fingerprint: String,
+    chunk_keys: Vec<String>,
+    matcher: CompactMatcher,
+}
+
+fn manifest_path(filter_dir: &Path) -> PathBuf {
+    filter_dir.join(MANIFEST_FILE)
+}
+
+/// Deterministic fingerprint covering format version, active toggles, custom
+/// rules, enabled lists, and cached list file metadata.
+pub fn bundle_fingerprint(filter_dir: &Path, config: &ShieldConfig, lists: &[FilterListEntry]) -> String {
+    let sorted = |items: &[String]| {
+        let mut v: Vec<String> = items
+            .iter()
+            .map(|s| filter_lists::normalize_domain(s).unwrap_or_else(|| s.trim().to_ascii_lowercase()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let mut enabled: Vec<&FilterListEntry> = lists.iter().filter(|l| l.enabled).collect();
+    enabled.sort_by(|a, b| a.id.cmp(&b.id));
+    let list_meta: Vec<Value> = enabled
+        .into_iter()
+        .map(|entry| {
+            let file = filter_lists::list_path(filter_dir, &entry.id)
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| {
+                    let nanos = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+                    (m.len(), nanos.0, nanos.1)
+                });
+            json!([
+                entry.id,
+                entry.category,
+                entry.rule_count,
+                entry.last_updated,
+                file.map(|f| f.0),
+                file.map(|f| f.1),
+                file.map(|f| f.2),
+            ])
+        })
+        .collect();
+    let payload = json!({
+        "v": BUNDLE_FORMAT_VERSION,
+        "ad": config.adblock_enabled,
+        "tr": config.tracker_protection,
+        "co": config.cosmetic_filtering,
+        "off": sorted(&config.shields_off),
+        "blk": sorted(&config.custom_blocks),
+        "alw": sorted(&config.custom_allows),
+        "lists": list_meta,
+    })
+    .to_string();
+    filter_lists::fnv1a_128_hex(payload.as_bytes())
+}
+
+/// Loads the cached manifest when its fingerprint matches and every compiled
+/// chunk blob is still present on disk.
+pub fn load_manifest(filter_dir: &Path, fingerprint: &str) -> Option<(Vec<String>, DomainMatcher)> {
+    let raw = std::fs::read_to_string(manifest_path(filter_dir)).ok()?;
+    let manifest: BundleManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.version != BUNDLE_FORMAT_VERSION || manifest.fingerprint != fingerprint {
+        return None;
+    }
+    if manifest
+        .chunk_keys
+        .iter()
+        .any(|key| !filter_dir.join(key).is_file())
+    {
+        return None;
+    }
+    Some((manifest.chunk_keys, DomainMatcher::from_compact(manifest.matcher)))
+}
+
+/// Persists the compiled bundle manifest atomically with `0600` permissions.
+pub fn save_manifest(
+    filter_dir: &Path,
+    fingerprint: &str,
+    chunk_keys: Vec<String>,
+    matcher: &DomainMatcher,
+) -> Result<(), String> {
+    let manifest = BundleManifest {
+        version: BUNDLE_FORMAT_VERSION,
+        fingerprint: fingerprint.to_string(),
+        chunk_keys,
+        matcher: matcher.to_compact(),
+    };
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    filter_lists::write_private_atomic(&manifest_path(filter_dir), &bytes)
 }
 
 fn third_party_block(domain: &str) -> Value {
@@ -403,10 +586,53 @@ impl AdBlockEngine {
         }
     }
 
+    /// True when filtering is disabled on `page_host` (`shields_off`, `custom_allows`,
+    /// or a list `@@||page_host^$document` rule).
+    pub fn is_page_exempt(&self, page_host: &str) -> bool {
+        self.matcher
+            .read()
+            .ok()
+            .is_some_and(|m| m.is_page_exempt(&page_host.to_ascii_lowercase()))
+    }
+
     /// Looks up the active block category for `host` (respecting toggles and custom rules).
     pub fn classify_host(&self, host: &str) -> Option<BlockCategory> {
         let host = host.to_ascii_lowercase();
         let matcher = self.matcher.read().ok()?.clone();
+        if matcher.is_custom_allowed(&host) {
+            return None;
+        }
+        if matcher.is_custom_blocked(&host) {
+            return Some(BlockCategory::Ad);
+        }
+        let cat = matcher.category_of(&host)?;
+        match cat {
+            BlockCategory::Ad | BlockCategory::Cryptominer if !self.shields_db.is_enabled("adblock_enabled", true) => None,
+            BlockCategory::Tracker | BlockCategory::Fingerprinter if !self.shields_db.is_enabled("tracker_protection", true) => None,
+            _ => Some(cat),
+        }
+    }
+
+    /// Classifies a subresource or pop-up request made from `page_host`, mirroring
+    /// WebKit precedence (`shields_off`/`custom_allows` > `custom_blocks` > `doc_allows` > third-party lists).
+    pub fn classify_for_page(&self, host: &str, page_host: &str) -> Option<BlockCategory> {
+        let host = host.to_ascii_lowercase();
+        let page = page_host.to_ascii_lowercase();
+        let matcher = self.matcher.read().ok()?.clone();
+        if !page.is_empty() && (matcher.is_shields_off(&page) || matcher.is_custom_allowed(&page)) {
+            return None;
+        }
+        if matcher.is_custom_allowed(&host) {
+            return None;
+        }
+        if matcher.is_custom_blocked(&host) {
+            return Some(BlockCategory::Ad);
+        }
+        if !page.is_empty()
+            && (matcher.is_doc_allowed(&page) || filter_lists::is_same_host_or_subdomain(&host, &page))
+        {
+            return None;
+        }
         let cat = matcher.category_of(&host)?;
         match cat {
             BlockCategory::Ad | BlockCategory::Cryptominer if !self.shields_db.is_enabled("adblock_enabled", true) => None,

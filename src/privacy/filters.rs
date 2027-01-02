@@ -70,11 +70,8 @@ unsafe extern "C" fn loaded(
 }
 
 /// Computes the deterministic store key for `(name, rules)`.
-fn store_key(name: &str, rules: &str) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    rules.hash(&mut hasher);
-    format!("{name}-{:016x}", hasher.finish())
+pub fn store_key(name: &str, rules: &str) -> String {
+    format!("{name}-{}", super::filter_lists::fnv1a_128_hex(rules.as_bytes()))
 }
 
 /// Reuses the list compiled from identical rules on an earlier launch, which
@@ -119,8 +116,66 @@ fn load_or_compile_id(
     }
 }
 
-/// Compiles/loads a batch of named rule chunks and removes any stale compiled
-/// blobs matching `prefix` that are not part of the new batch.
+/// Loads already-compiled filters strictly from disk without recompiling.
+/// Returns `Err` with the first missing/corrupt key so the caller can rebuild.
+pub fn load_existing_many(
+    dir: &std::path::Path,
+    keys: Vec<String>,
+    done: impl FnOnce(Result<Vec<Filter>, String>) + 'static,
+) {
+    let dir = dir.to_path_buf();
+    let done = Rc::new(std::cell::RefCell::new(Some(done)));
+    load_existing_seq(dir, keys, Vec::new(), done);
+}
+
+fn load_existing_seq(
+    dir: std::path::PathBuf,
+    mut remaining: Vec<String>,
+    mut filters: Vec<Filter>,
+    done: Rc<std::cell::RefCell<Option<impl FnOnce(Result<Vec<Filter>, String>) + 'static>>>,
+) {
+    if remaining.is_empty() {
+        if let Some(cb) = done.borrow_mut().take() {
+            cb(Ok(filters));
+        }
+        return;
+    }
+    let key = remaining.remove(0);
+    let (Some(path), Ok(c_key)) = (dir.to_str().and_then(|d| CString::new(d).ok()), CString::new(key.as_str())) else {
+        if let Some(cb) = done.borrow_mut().take() {
+            cb(Err(format!("invalid filter key: {key}")));
+        }
+        return;
+    };
+    let dir_next = dir.clone();
+    let missing_label = key.clone();
+    let handler: Box<Done> = Box::new(Box::new(move |result: Result<Filter, String>| match result {
+        Ok(filter) => {
+            filters.push(filter);
+            load_existing_seq(dir_next, remaining, filters, done);
+        }
+        Err(_) => {
+            if let Some(cb) = done.borrow_mut().take() {
+                cb(Err(format!("{missing_label}: not compiled")));
+            }
+        }
+    }));
+    // SAFETY: the store stays alive during the async load; `loaded` reclaims `handler`.
+    unsafe {
+        let store = ffi::webkit_user_content_filter_store_new(path.as_ptr());
+        ffi::webkit_user_content_filter_store_load(
+            store,
+            c_key.as_ptr(),
+            ptr::null_mut(),
+            Some(loaded),
+            Box::into_raw(handler).cast(),
+        );
+        glib::gobject_ffi::g_object_unref(store.cast());
+    }
+}
+
+/// Compiles/loads a batch of named rule chunks and removes stale compiled blobs
+/// matching `prefix` only after the new batch compiles cleanly.
 pub fn load_or_compile_many(
     dir: &std::path::Path,
     prefix: &str,
@@ -135,10 +190,16 @@ pub fn load_or_compile_many(
         .into_iter()
         .map(|(name, rules)| (store_key(&name, &rules), rules))
         .collect();
-    remove_stale_except(dir, prefix, &keep);
+    let dir_cleanup = dir.to_path_buf();
+    let prefix = prefix.to_string();
 
     let dir = dir.to_path_buf();
-    let done = Rc::new(std::cell::RefCell::new(Some(done)));
+    let done = Rc::new(std::cell::RefCell::new(Some(move |filters, errors: Vec<String>| {
+        if errors.is_empty() {
+            remove_stale_except(&dir_cleanup, &prefix, &keep);
+        }
+        done(filters, errors);
+    })));
     compile_seq(dir, keyed, Vec::new(), Vec::new(), done);
 }
 
@@ -168,7 +229,7 @@ fn compile_seq(
 }
 
 /// Deletes compiled files matching `prefix` whose names are not in `keep`.
-fn remove_stale_except(dir: &std::path::Path, prefix: &str, keep: &HashSet<String>) {
+pub fn remove_stale_except(dir: &std::path::Path, prefix: &str, keep: &HashSet<String>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if entry.path().is_file() && name.starts_with(prefix) && !keep.contains(&name) {

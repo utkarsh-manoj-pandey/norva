@@ -221,28 +221,26 @@ fn blocked(window: &Rc<Window>, tab_id: u64, url: &str, message: &Value) {
     let Some(tab) = window.tab(tab_id) else { return };
     let Some(hosts) = message.get("hosts").and_then(Value::as_array) else { return };
     let page = util::host_of(url).unwrap_or_default();
-    let page_exempt = window
-        .app
-        .shields_off()
-        .iter()
-        .any(|off| page == *off || page.ends_with(&format!(".{off}")));
-    if page_exempt {
-        return;
-    }
+    let mut changed = false;
     for host in hosts.iter().filter_map(Value::as_str).take(50) {
         let host = host.to_ascii_lowercase();
-        // Verify every host against our active matcher (baseline + loaded lists + custom rules + toggles).
-        let Some(category) = window.app.adblock.classify_host(&host) else { continue };
-        let seen = tab.blocked.borrow().len();
-        if seen >= 300 {
+        if tab.blocked.borrow().contains(&host) {
+            continue;
+        }
+        if tab.blocked.borrow().len() >= 300 {
             break;
         }
-        tab.blocked.borrow_mut().insert(format!("{host}#{seen}"));
-        if !window.private {
-            let _ = window.app.db.shields.record_block(category, &host, &page);
+        // Verify against the active matcher using the same precedence as WebKit rules
+        // (`shields_off` / `custom_allows` > `custom_blocks` > `@@||page^$document` > third-party lists).
+        let Some(category) = window.app.adblock.classify_for_page(&host, &page) else { continue };
+        if tab.blocked.borrow_mut().insert(host.clone()) {
+            changed = true;
+            if !window.private {
+                let _ = window.app.db.shields.record_block(category, &host, &page);
+            }
         }
     }
-    if window.active_id() == tab_id {
+    if changed && window.active_id() == tab_id {
         window.set_blocked_count(tab.blocked.borrow().len());
     }
 }

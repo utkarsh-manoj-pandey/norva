@@ -229,6 +229,7 @@ pub struct App {
     private_context: RefCell<Option<WebContext>>,
     block_filters: RefCell<Vec<filters::Filter>>,
     https_filter: RefCell<Option<filters::Filter>>,
+    compile_serial: Cell<u64>,
     pub filter_updating: Cell<bool>,
     pub filter_status: RefCell<Option<String>>,
     managers: RefCell<Vec<glib::WeakRef<UserContentManager>>>,
@@ -272,6 +273,7 @@ impl App {
             private_context: RefCell::new(None),
             block_filters: RefCell::new(Vec::new()),
             https_filter: RefCell::new(None),
+            compile_serial: Cell::new(0),
             filter_updating: Cell::new(false),
             filter_status: RefCell::new(None),
             managers: RefCell::new(Vec::new()),
@@ -482,40 +484,95 @@ impl App {
         }
     }
 
-    /// (Re)builds modular content-blocker rule lists on a background thread and
-    /// applies the compiled WebKit filters to every open tab.
+    /// Loads the cached filter manifest when up to date, or rebuilds modular
+    /// content-blocker chunks on a background thread and applies them.
     pub fn compile_filters(self: &Rc<Self>, done: impl FnOnce(Rc<Self>) + 'static) {
+        let serial = self.compile_serial.get().wrapping_add(1);
+        self.compile_serial.set(serial);
         let dir = self.config.filter_dir.clone();
         let _ = std::fs::create_dir_all(&dir);
         let config = self.shield_config();
         let lists = self.db.shields.get_filter_lists().unwrap_or_default();
         let https = adblocker::https_rules(self.insecure_hosts.borrow().iter());
+        let fingerprint = adblocker::bundle_fingerprint(&dir, &config, &lists);
         let state = glib::thread_guard::ThreadGuard::new((self.clone(), done));
         let build_dir = dir.clone();
+        let fp_bg = fingerprint.clone();
+
+        enum Prepared {
+            Cached {
+                chunk_keys: Vec<String>,
+                matcher: crate::privacy::DomainMatcher,
+            },
+            Rebuilt {
+                chunks: Vec<(String, String)>,
+                matcher: crate::privacy::DomainMatcher,
+            },
+        }
 
         std::thread::spawn(move || {
-            let bundle = adblocker::build_filter_bundle(&build_dir, &config, &lists);
+            let prepared = match adblocker::load_manifest(&build_dir, &fp_bg) {
+                Some((chunk_keys, matcher)) => Prepared::Cached { chunk_keys, matcher },
+                None => {
+                    let (chunks, matcher) = adblocker::build_filter_bundle(&build_dir, &config, &lists);
+                    Prepared::Rebuilt { chunks, matcher }
+                }
+            };
             glib::idle_add_once(move || {
                 let (app, done) = state.into_inner();
-                let (chunks, matcher) = bundle;
-                app.adblock.set_matcher(matcher);
-                let app_next = app.clone();
-                let dir_next = dir.clone();
-                filters::load_or_compile_many(&dir, "shield-", chunks, move |compiled, errors| {
-                    for err in errors {
-                        eprintln!("norva: content filter error: {err}");
+                if app.compile_serial.get() != serial {
+                    return done(app);
+                }
+                match prepared {
+                    Prepared::Cached { chunk_keys, matcher } => {
+                        let app_ok = app.clone();
+                        let dir_ok = dir.clone();
+                        let https_ok = https.clone();
+                        filters::load_existing_many(&dir, chunk_keys, move |result| {
+                            if app_ok.compile_serial.get() != serial {
+                                return done(app_ok);
+                            }
+                            match result {
+                                Ok(compiled) => {
+                                    app_ok.adblock.set_matcher(matcher);
+                                    *app_ok.block_filters.borrow_mut() = compiled;
+                                    finish_https_filter(app_ok, dir_ok, https_ok, serial, done);
+                                }
+                                Err(err) => {
+                                    eprintln!("norva: cached filter load failed ({err}); rebuilding");
+                                    let config = app_ok.shield_config();
+                                    let lists = app_ok.db.shields.get_filter_lists().unwrap_or_default();
+                                    let rebuild_fp = adblocker::bundle_fingerprint(&dir_ok, &config, &lists);
+                                    let rebuild_dir = dir_ok.clone();
+                                    let fallback_state = glib::thread_guard::ThreadGuard::new((app_ok, done));
+                                    std::thread::spawn(move || {
+                                        let (chunks, matcher) =
+                                            adblocker::build_filter_bundle(&rebuild_dir, &config, &lists);
+                                        glib::idle_add_once(move || {
+                                            let (app_fb, done_fb) = fallback_state.into_inner();
+                                            if app_fb.compile_serial.get() != serial {
+                                                return done_fb(app_fb);
+                                            }
+                                            apply_rebuilt_bundle(
+                                                app_fb,
+                                                dir_ok,
+                                                https_ok,
+                                                rebuild_fp,
+                                                chunks,
+                                                matcher,
+                                                serial,
+                                                done_fb,
+                                            );
+                                        });
+                                    });
+                                }
+                            }
+                        });
                     }
-                    *app_next.block_filters.borrow_mut() = compiled;
-                    let app_final = app_next.clone();
-                    filters::load_or_compile(&dir_next, "https", https, move |result| {
-                        match result {
-                            Ok(filter) => *app_final.https_filter.borrow_mut() = Some(filter),
-                            Err(err) => eprintln!("norva: HTTPS upgrade unavailable: {err}"),
-                        }
-                        app_final.refresh_managers();
-                        done(app_final);
-                    });
-                });
+                    Prepared::Rebuilt { chunks, matcher } => {
+                        apply_rebuilt_bundle(app, dir, https, fingerprint, chunks, matcher, serial, done);
+                    }
+                }
             });
         });
     }
@@ -914,6 +971,64 @@ impl App {
             gtk::main_quit();
         }
     }
+}
+
+fn apply_rebuilt_bundle(
+    app: Rc<App>,
+    dir: PathBuf,
+    https: String,
+    fingerprint: String,
+    chunks: Vec<(String, String)>,
+    matcher: crate::privacy::DomainMatcher,
+    serial: u64,
+    done: impl FnOnce(Rc<App>) + 'static,
+) {
+    let chunk_keys: Vec<String> = chunks
+        .iter()
+        .map(|(name, rules)| filters::store_key(name, rules))
+        .collect();
+    let app_next = app.clone();
+    let dir_next = dir.clone();
+    let matcher_slot = Rc::new(RefCell::new(Some(matcher)));
+    let matcher_ref = matcher_slot.clone();
+    filters::load_or_compile_many(&dir, "shield-", chunks, move |compiled, errors| {
+        if app_next.compile_serial.get() != serial {
+            return done(app_next);
+        }
+        for err in &errors {
+            eprintln!("norva: content filter error: {err}");
+        }
+        if let Some(matcher) = matcher_ref.borrow_mut().take() {
+            if errors.is_empty()
+                && let Err(err) = adblocker::save_manifest(&dir_next, &fingerprint, chunk_keys, &matcher)
+            {
+                eprintln!("norva: could not save filter manifest: {err}");
+            }
+            app_next.adblock.set_matcher(matcher);
+        }
+        *app_next.block_filters.borrow_mut() = compiled;
+        finish_https_filter(app_next, dir_next, https, serial, done);
+    });
+}
+
+fn finish_https_filter(
+    app: Rc<App>,
+    dir: PathBuf,
+    https: String,
+    serial: u64,
+    done: impl FnOnce(Rc<App>) + 'static,
+) {
+    let app_final = app.clone();
+    filters::load_or_compile(&dir, "https", https, move |result| {
+        if app_final.compile_serial.get() == serial {
+            match result {
+                Ok(filter) => *app_final.https_filter.borrow_mut() = Some(filter),
+                Err(err) => eprintln!("norva: HTTPS upgrade unavailable: {err}"),
+            }
+            app_final.refresh_managers();
+        }
+        done(app_final);
+    });
 }
 
 fn set_proxy(context: &WebContext, proxy: &str) {

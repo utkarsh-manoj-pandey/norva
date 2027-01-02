@@ -391,7 +391,7 @@ fn shields(ctx: &PageContext) -> String {
             let err_label = l
                 .last_error
                 .as_deref()
-                .map(|e| format!(" · error: {e}"))
+                .map(|e| format!(" · error: {}", esc(e)))
                 .unwrap_or_default();
             let remove = if l.url == "local" || l.id.starts_with("custom-") {
                 format!(

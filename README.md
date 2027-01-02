@@ -31,7 +31,7 @@
 | **Core** | **Rust 2024 Edition** | Native binary (`norva`), LTO + strip + `panic = "abort"` release profile. |
 | **Browser Chrome** | **GTK-3 (`gtk 0.18`)** | Title-bar tab strip (or vertical tabs sidebar), dark/light/system themes, embedded Cairo-rendered SVG icons, popovers, command switcher. |
 | **Web Engine** | **WebKitGTK (`webkit2gtk 2.0.2`, `v2_40`)** | Sandboxed web processes, ITP enabled, third-party cookies blocked, TLS errors fail closed, DNS prefetching disabled, isolated `norva` script world for internal pages & login prompts. |
-| **Content Blocking** | **`WebKitUserContentFilterStore` + `soup3`** | Compiled binary rule stores cached on disk, chunked under 40,000 rules per filter, built off the UI thread; hardened HTTPS filter updater respecting your configured proxy. |
+| **Content Blocking** | **`WebKitUserContentFilterStore` + `soup3`** | Compiled binary rule stores cached on disk with a deterministic FNV-1a manifest (`manifest.json`), chunked under 40,000 rules per filter with shared budgeted `@@` exception tails, selective `#@#` cosmetic exemptions, and a hardened HTTPS filter updater respecting your configured proxy. |
 | **Storage** | **SQLite (`rusqlite 0.40.2`)** | **7 separate SQLite files** (`WAL`, `temp_store = MEMORY`, 2 MB cache, `busy_timeout = 5000`; `secure_delete = ON` on `passwords.db`), swapped to `:memory:` in `--secure` mode. |
 | **Password Vault** | **Argon2id + XChaCha20-Poly1305** | `argon2` key derivation + per-field AEAD encryption bound to `domain\0username` AAD; secrets open only in native GTK dialogs. |
 
@@ -47,17 +47,18 @@ NORVA compiles blocking rules natively inside WebKit's content-blocker engine so
   - **EasyPrivacy** (`tracker`, enabled)
   - **Peter Lowe's Ad & Tracking List** (`ad`, enabled)
   - **EasyList Cookie Notices** (`annoyance`, disabled by default)
-- **Custom lists & local import**: Add any public `https://` subscription URL or import local `.txt` / `.list` files (up to 20 MB). Supports **ABP / EasyList / AdGuard**, **hosts** (`0.0.0.0` / `127.0.0.1`), and **plain domain** formats. Unsupported procedural syntax (`#+js`, `#?#`, `:has-text`, mixed `if-domain`/`unless-domain`, non-ASCII regexes) is skipped cleanly so WebKit never rejects a bundle.
-- **Custom domain rules**: Add explicit per-domain `block` (first- and third-party) or `allow` overrides from `norva://shields`. Both `custom_allows` and per-site `shields_off` overrides are appended to every compiled filter chunk (because WebKit evaluates `ignore-previous-rules` per filter object).
+- **Custom lists & local import**: Add any public `https://` subscription URL or import local `.txt` / `.list` files (up to 20 MB). Supports **ABP / EasyList / AdGuard** (including `@@` network/document allowlists and `#@#` cosmetic exceptions), **hosts** (`0.0.0.0` / `127.0.0.1`), and **plain domain** formats. Unsupported procedural syntax (`#+js`, `#?#`, `#@?#`, `#$#`, `#%#`, `:has-text`, mixed `if-domain`/`unless-domain`, non-ASCII regexes) is skipped cleanly so WebKit never rejects a bundle.
+- **Custom domain rules & cross-chunk precedence**: Add explicit per-domain `block` (first- and third-party) or `allow` overrides from `norva://shields`. Every compiled filter chunk replicates shared budgeted `@@` list exceptions (compacting `$document` allowlists up to 500 domains per rule and capping shared list tails at 15,000 rules so chunks keep room for blocking rules), `custom_blocks`, `custom_allows`, and per-site `shields_off` overrides in strict order: `block rules < list @@ exceptions < custom_blocks < custom_allows < shields_off`. Cross-category `$document` exemptions apply across ads, trackers, annoyances, and cosmetic chunks, and `#@#` cosmetic exceptions apply selectively via `unless-domain` so unrelated hiding rules remain active.
+- **Cached manifest fast startup**: Compiled chunk keys and a compact `DomainMatcher` snapshot are persisted in `manifest.json` (`0600`) keyed by a deterministic FNV-1a 128-bit fingerprint of active toggles, rules, and cached list file metadata. Launches that match the manifest load compiled WebKit binary blobs directly without re-parsing raw filter list text (and fall back cleanly to a full rebuild if any blob is missing or invalid). Stale compiled blobs are pruned only after a new batch compiles cleanly, and overlapping rebuilds are serialized with a generation counter.
 - **Independent protection toggles** (all persisted in `privacy_shields.db`):
   - Ad blocking (ads, cryptominers, and `ad` lists)
   - Tracker protection (analytics, telemetry, fingerprinters, and `tracker` lists)
-  - Cosmetic filtering (element hiding and `annoyance` lists)
+  - Cosmetic filtering (element hiding, `#@#` exemptions, and `annoyance` lists)
   - Tracking-parameter stripping (for omnibox navigation, link clicks, and middle/Ctrl+clicks)
   - Fingerprint defense (per-session canvas read-back noise + `navigator.globalPrivacyControl = true`)
   - Auto-update filter lists daily (opt-in, off by default; disabled in `--secure` mode)
-- **Hardened updater**: Uses `soup3` with manual redirect handling (max 5 hops, refuses HTTPS→HTTP downgrades and local/private targets), `ETag` / `If-Modified-Since` conditional fetches, a 30-second timeout, a 20 MB streaming cap, atomic `0600` cache writes, and your configured proxy (`settings.db`).
-- **Compact block counter**: An isolated-world `RESOURCE_WATCHER` reports only external subresource hostnames (no filter list is ever serialized into page JavaScript), and Rust verifies each host against the active `DomainMatcher` (baseline + loaded lists + custom rules + toggles).
+- **Hardened updater**: Uses `soup3` with manual redirect handling (max 5 hops, refuses HTTPS→HTTP downgrades and local/private targets), `ETag` / `If-Modified-Since` conditional fetches, a 30-second timeout, a 20 MB streaming cap, atomic `0600` cache writes, HTML-escaped error reporting in `norva://shields`, and your configured proxy (`settings.db`).
+- **Deduplicated block counter & private-window pop-up blocking**: An isolated-world `RESOURCE_WATCHER` reports unique subresource hostnames (no filter list is ever serialized into page JavaScript), and Rust classifies each host once per page against `DomainMatcher` using the same precedence as WebKit (`shields_off`/`custom_allows` > `custom_blocks` > `@@||page^$document` > third-party lists). Because WebKitGTK does not expose a per-request content-blocker hit callback, the counter reports unique blocked hosts observed in page elements rather than duplicate resource paths. Pop-up blocking (`connect_create`) uses the same matcher in both normal and private windows, skipping only database logging in private mode.
 
 ---
 
@@ -138,7 +139,7 @@ cargo run -- https://duckduckgo.com
 cargo test --all-targets
 ```
 
-Includes unit and integration tests for all 7 databases, query routing, bookmark HTML round-tripping, proxy/host validation, EasyList/hosts/cosmetic parsing, WebKit rule constraints, custom rule overrides, local list imports, theme CSS parsing, icon rendering, and live WebKitGTK content-filter compilation & blocking (`tests/webkit_filters.rs`).
+Includes unit and integration tests for all 7 databases, query routing, bookmark HTML round-tripping, proxy/host validation, EasyList/hosts/`#@#` cosmetic parsing, WebKit rule constraints, multi-chunk (>40,000-rule) `@@` exception replication and precedence, tail budgeting, manifest cache round-tripping and invalidation, `norva://shields` error escaping, custom rule overrides, local list imports, theme CSS parsing, icon rendering, and live WebKitGTK multi-chunk content-filter compilation, blocking, `$document`/`#@#` exemptions, and fast blob reload (`tests/webkit_filters.rs`).
 
 ---
 

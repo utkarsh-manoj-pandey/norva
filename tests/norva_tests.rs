@@ -545,14 +545,21 @@ example.com#+js(abort-on-property-read, foo)
     assert!(!parsed.domains.contains(&"mixed.example".to_string()));
     assert!(!parsed.domains.contains(&"bad.example".to_string()));
     assert!(!parsed.domains.contains(&"unwanted.example".to_string()));
-    assert_eq!(parsed.exception_rules.len(), 2);
+    assert_eq!(parsed.exception_domains, vec!["safe.example.com".to_string()]);
+    assert_eq!(parsed.doc_exception_domains, vec!["trusted.example".to_string()]);
     assert_eq!(parsed.global_cosmetic, vec![".global-ad-slot".to_string()]);
     assert_eq!(parsed.domain_cosmetic.len(), 2);
 
     // Every generated trigger must respect WebKit's subset.
     let mut all_rules = parsed.network_rules.clone();
     all_rules.extend(parsed.exception_rules.clone());
-    all_rules.extend(filter_lists::cosmetic_rules(&parsed.global_cosmetic, &parsed.domain_cosmetic));
+    all_rules.extend(filter_lists::compact_if_domain_ignore_rules(parsed.doc_exception_domains.clone()));
+    all_rules.extend(filter_lists::cosmetic_rules_with_exceptions(
+        &parsed.global_cosmetic,
+        &parsed.domain_cosmetic,
+        &parsed.global_cosmetic_exceptions,
+        &parsed.domain_cosmetic_exceptions,
+    ));
     for rule in &all_rules {
         let trigger = rule.get("trigger").unwrap();
         let url_filter = trigger.get("url-filter").unwrap().as_str().unwrap();
@@ -666,7 +673,282 @@ fn adblock_bundle_honors_toggles_custom_rules_and_imported_lists() {
         custom_blocks: vec!["only-this.example".to_string()],
         custom_allows: vec![],
     };
-    let (off_chunks, _) = build_filter_bundle(&dir, &off_cfg, &lists);
+    let (off_chunks, off_matcher) = build_filter_bundle(&dir, &off_cfg, &lists);
     assert_eq!(off_chunks.len(), 1);
     assert!(off_chunks[0].0.starts_with("shield-ads-"));
+    // Custom blocks stay active even when global adblock is switched off.
+    let off_engine = AdBlockEngine::new(db);
+    off_engine.set_matcher(off_matcher);
+    assert_eq!(off_engine.classify_host("only-this.example"), Some(BlockCategory::Ad));
+    assert_eq!(off_engine.classify_for_page("only-this.example", "only-this.example"), Some(BlockCategory::Ad));
+    assert_eq!(off_engine.classify_host("doubleclick.net"), None);
+}
+
+#[test]
+fn multi_chunk_bundle_replicates_exceptions_and_enforces_precedence() {
+    use norva::db::shields_db::{BlockCategory, ShieldsDatabase};
+    use norva::privacy::adblocker::{AdBlockEngine, ShieldConfig, build_filter_bundle};
+    use norva::privacy::filter_lists;
+    use serde_json::Value;
+
+    let dir = get_test_dir("multi_chunk");
+    let db = Arc::new(ShieldsDatabase::new(&dir.join("shields.db")).unwrap());
+    let mut big_list = String::new();
+    big_list.push_str("||early-allowed.example^\n");
+    big_list.push_str("||override-allow.example^\n");
+    big_list.push_str("@@||early-allowed.example^\n");
+    big_list.push_str("@@||override-allow.example^\n");
+    big_list.push_str("@@||doc-exempt.example^$document\n");
+    for i in 0..42_000 {
+        big_list.push_str(&format!("||ad-{i}.example^\n"));
+    }
+    let src = dir.join("big.txt");
+    fs::write(&src, &big_list).unwrap();
+    filter_lists::import_local_file(&dir, "custom-big", &src).unwrap();
+    db.upsert_filter_list("custom-big", "Big", "local", "ad", true).unwrap();
+
+    let cfg = ShieldConfig {
+        adblock_enabled: true,
+        tracker_protection: true,
+        cosmetic_filtering: true,
+        shields_off: vec!["shields-off.example".to_string()],
+        custom_blocks: vec!["override-allow.example".to_string(), "user-allow.example".to_string()],
+        custom_allows: vec!["user-allow.example".to_string()],
+    };
+    let (chunks, matcher) = build_filter_bundle(&dir, &cfg, &db.get_filter_lists().unwrap());
+    let ad_chunks: Vec<&(String, String)> = chunks.iter().filter(|(n, _)| n.starts_with("shield-ads-")).collect();
+    assert!(ad_chunks.len() >= 2, "expected multiple ad chunks, got {}", ad_chunks.len());
+
+    // Every ad chunk must stay under MAX_RULES_PER_FILTER and carry exceptions in strict order:
+    // list `@@` < custom_blocks < custom_allows < shields_off.
+    for (name, json_str) in &ad_chunks {
+        let arr: Vec<Value> = serde_json::from_str(json_str).unwrap();
+        assert!(arr.len() <= filter_lists::MAX_RULES_PER_FILTER, "{name} exceeded rule limit: {}", arr.len());
+        let pos = |needle: &str| {
+            arr.iter().position(|r| r.to_string().contains(needle)).unwrap_or_else(|| {
+                panic!("{name} is missing rule containing {needle}")
+            })
+        };
+        let p_doc = pos("*doc-exempt.example");
+        let p_allow = arr
+            .iter()
+            .position(|r| {
+                r["action"]["type"] == "ignore-previous-rules"
+                    && r["trigger"]["url-filter"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("early-allowed\\.example"))
+            })
+            .unwrap_or_else(|| panic!("{name} missing list allow for early-allowed.example"));
+        let p_list_override = arr
+            .iter()
+            .position(|r| {
+                r["action"]["type"] == "ignore-previous-rules"
+                    && r["trigger"]["url-filter"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("override-allow\\.example"))
+            })
+            .unwrap_or_else(|| panic!("{name} missing list @@ for override-allow.example"));
+        let p_custom_block = arr
+            .iter()
+            .rposition(|r| {
+                r["action"]["type"] == "block"
+                    && r["trigger"].get("load-type").is_none()
+                    && r["trigger"]["url-filter"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("override-allow\\.example"))
+            })
+            .unwrap_or_else(|| panic!("{name} missing custom block for override-allow.example"));
+        let p_custom_allow = pos("*user-allow.example");
+        let p_shields_off = pos("*shields-off.example");
+
+        assert!(p_doc < p_custom_block, "{name}: doc allow must precede custom block");
+        assert!(p_allow < p_custom_block, "{name}: list allow must precede custom block");
+        assert!(p_list_override < p_custom_block, "{name}: list @@ must precede custom block");
+        assert!(p_custom_block < p_custom_allow, "{name}: custom block must precede custom allow");
+        assert!(p_custom_allow < p_shields_off, "{name}: custom allow must precede shields_off");
+    }
+
+    // Cross-category `$document` exemption must also land in trackers and cosmetic chunks.
+    for prefix in ["shield-trackers-", "shield-cosmetic-"] {
+        let group: Vec<_> = chunks.iter().filter(|(n, _)| n.starts_with(prefix)).collect();
+        assert!(!group.is_empty(), "missing {prefix} chunk");
+        for (name, json_str) in group {
+            assert!(json_str.contains("*doc-exempt.example"), "{name} missing cross-category $document allow");
+        }
+    }
+
+    // Matcher parity with WebKit precedence.
+    let engine = AdBlockEngine::new(db);
+    engine.set_matcher(matcher);
+    assert_eq!(engine.classify_for_page("early-allowed.example", "news.example"), None);
+    assert_eq!(engine.classify_for_page("override-allow.example", "news.example"), Some(BlockCategory::Ad));
+    assert_eq!(engine.classify_for_page("override-allow.example", "doc-exempt.example"), Some(BlockCategory::Ad));
+    assert_eq!(engine.classify_for_page("doubleclick.net", "doc-exempt.example"), None);
+    assert_eq!(engine.classify_for_page("override-allow.example", "shields-off.example"), None);
+    assert_eq!(engine.classify_for_page("override-allow.example", "user-allow.example"), None);
+    assert_eq!(engine.classify_for_page("user-allow.example", "news.example"), None);
+    assert_eq!(engine.classify_for_page("doubleclick.net", "sub.doubleclick.net"), None);
+    assert_eq!(engine.classify_for_page("ad-5.example", "news.example"), Some(BlockCategory::Ad));
+}
+
+#[test]
+fn cosmetic_exceptions_are_parsed_and_applied_selectively() {
+    use norva::privacy::filter_lists;
+    use serde_json::Value;
+
+    let sample = r#"
+##.global-ad
+##.cookie-wall
+##.always-skip
+#@#.always-skip
+good.example#@#.cookie-wall
+a.example,b.example,sub.c.example##.promo
+a.example,c.example#@#.promo
+~neg.example##.bar
+other.example#@#.bar
+~ignored.example#@#.bad
+"#;
+    let parsed = filter_lists::parse(sample, true);
+    assert_eq!(parsed.global_cosmetic_exceptions, vec![".always-skip"]);
+    assert_eq!(parsed.domain_cosmetic_exceptions.len(), 3);
+
+    let rules: Vec<Value> = filter_lists::cosmetic_rules_with_exceptions(
+        &parsed.global_cosmetic,
+        &parsed.domain_cosmetic,
+        &parsed.global_cosmetic_exceptions,
+        &parsed.domain_cosmetic_exceptions,
+    );
+    let as_text = Value::Array(rules.clone()).to_string();
+    assert!(!as_text.contains(".always-skip"), "global #@#.always-skip must drop rule: {as_text}");
+    assert!(as_text.contains(".global-ad"), "unrelated global selector must stay");
+
+    let cookie = rules.iter().find(|r| r["action"]["selector"] == ".cookie-wall").expect("cookie-wall rule");
+    assert_eq!(cookie["trigger"]["unless-domain"], serde_json::json!(["*good.example"]));
+
+    let promo = rules.iter().find(|r| r["action"]["selector"] == ".promo").expect("promo rule");
+    assert_eq!(promo["trigger"]["if-domain"], serde_json::json!(["*b.example"]));
+
+    let bar = rules.iter().find(|r| r["action"]["selector"] == ".bar").expect("bar rule");
+    assert_eq!(bar["trigger"]["unless-domain"], serde_json::json!(["*neg.example", "*other.example"]));
+}
+
+#[test]
+fn exception_tail_budget_caps_pathological_allowlists() {
+    use norva::db::shields_db::ShieldsDatabase;
+    use norva::privacy::adblocker::{ShieldConfig, build_filter_bundle};
+    use norva::privacy::filter_lists;
+    use serde_json::Value;
+
+    let dir = get_test_dir("tail_budget");
+    let db = ShieldsDatabase::new(&dir.join("shields.db")).unwrap();
+    let mut text = String::from("||blocked.example^\n");
+    for i in 0..17_000 {
+        text.push_str(&format!("@@||allow-{i}.example^\n"));
+    }
+    let src = dir.join("allows.txt");
+    fs::write(&src, &text).unwrap();
+    filter_lists::import_local_file(&dir, "custom-allows", &src).unwrap();
+    db.upsert_filter_list("custom-allows", "Allows", "local", "ad", true).unwrap();
+
+    let cfg = ShieldConfig {
+        adblock_enabled: true,
+        tracker_protection: false,
+        cosmetic_filtering: false,
+        shields_off: vec!["off.example".to_string()],
+        custom_blocks: vec![],
+        custom_allows: vec!["user-allow.example".to_string()],
+    };
+    let (chunks, _) = build_filter_bundle(&dir, &cfg, &db.get_filter_lists().unwrap());
+    let (_, json_str) = chunks.iter().find(|(n, _)| n == "shield-ads-0").expect("ad chunk");
+    let arr: Vec<Value> = serde_json::from_str(json_str).unwrap();
+    assert!(arr.len() <= filter_lists::MAX_RULES_PER_FILTER);
+    assert!(arr.len() <= filter_lists::MAX_LIST_TAIL_RULES + 200);
+    // User overrides must never be truncated by the list exception cap.
+    assert!(json_str.contains("*user-allow.example"));
+    assert!(json_str.contains("*off.example"));
+}
+
+#[test]
+fn bundle_manifest_round_trips_and_invalidates_on_change() {
+    use norva::db::shields_db::{BlockCategory, ShieldsDatabase};
+    use norva::privacy::adblocker::{
+        ShieldConfig, build_filter_bundle, bundle_fingerprint, load_manifest, save_manifest,
+    };
+    use norva::privacy::filter_lists;
+
+    let dir = get_test_dir("manifest_cache");
+    let db = ShieldsDatabase::new(&dir.join("shields.db")).unwrap();
+    let src = dir.join("list.txt");
+    fs::write(&src, "||cached-tracker.example^\n@@||cached-doc.example^$document\n").unwrap();
+    filter_lists::import_local_file(&dir, "custom-cache", &src).unwrap();
+    db.upsert_filter_list("custom-cache", "Cache", "local", "tracker", true).unwrap();
+
+    let cfg = ShieldConfig {
+        adblock_enabled: true,
+        tracker_protection: true,
+        cosmetic_filtering: false,
+        shields_off: vec!["off.example".to_string()],
+        custom_blocks: vec!["blk.example".to_string()],
+        custom_allows: vec!["alw.example".to_string()],
+    };
+    let lists = db.get_filter_lists().unwrap();
+    let fp = bundle_fingerprint(&dir, &cfg, &lists);
+    let (chunks, matcher) = build_filter_bundle(&dir, &cfg, &lists);
+    let keys: Vec<String> = chunks
+        .iter()
+        .map(|(n, r)| norva::privacy::filters::store_key(n, r))
+        .collect();
+    // Simulate compiled blobs existing on disk.
+    for key in &keys {
+        fs::write(dir.join(key), b"blob").unwrap();
+    }
+    save_manifest(&dir, &fp, keys.clone(), &matcher).unwrap();
+
+    let (loaded_keys, loaded_matcher) = load_manifest(&dir, &fp).expect("manifest cache hit");
+    assert_eq!(loaded_keys, keys);
+    assert_eq!(loaded_matcher.category_of("cached-tracker.example"), Some(BlockCategory::Tracker));
+    assert!(loaded_matcher.is_doc_allowed("cached-doc.example"));
+    assert!(loaded_matcher.is_custom_blocked("blk.example"));
+    assert!(loaded_matcher.is_custom_allowed("alw.example"));
+    assert!(loaded_matcher.is_shields_off("off.example"));
+
+    // Changing config changes fingerprint -> miss.
+    let mut changed_cfg = cfg.clone();
+    changed_cfg.cosmetic_filtering = true;
+    assert!(load_manifest(&dir, &bundle_fingerprint(&dir, &changed_cfg, &lists)).is_none());
+
+    // Changing the raw cached file changes fingerprint -> miss.
+    filter_lists::write_cached(&dir, "custom-cache", "||different.example^\n").unwrap();
+    assert!(load_manifest(&dir, &bundle_fingerprint(&dir, &cfg, &lists)).is_none());
+
+    // Missing compiled blob invalidates manifest even with matching fingerprint.
+    fs::remove_file(dir.join(&keys[0])).unwrap();
+    assert!(load_manifest(&dir, &fp).is_none());
+}
+
+#[test]
+fn shields_page_escapes_filter_errors() {
+    use norva::config::NorvaConfig;
+    use norva::db::DatabaseManager;
+    use norva::ui::pages::{PageContext, render};
+
+    let cfg = NorvaConfig::init(true);
+    let db = DatabaseManager::init(&cfg).unwrap();
+    db.shields
+        .record_filter_error("easylist", "<img src=x onerror=alert(1)> & bad")
+        .unwrap();
+    let html = render(
+        &PageContext {
+            db: &db,
+            dark: true,
+            private: false,
+            shields_off: &[],
+            js_off: &[],
+            filter_updating: false,
+            filter_status: None,
+        },
+        "shields",
+    );
+    assert!(!html.contains("<img src=x onerror=alert(1)>"));
+    assert!(html.contains("&lt;img src=x onerror=alert(1)&gt; &amp; bad"));
 }

@@ -54,9 +54,10 @@ pub const LOGIN_WATCHER: &str = r#"
 })();
 "#;
 
-/// Reports external subresource URLs so Rust can classify blocked trackers/ads
-/// against all active filter lists without injecting huge domain arrays into pages.
-/// (The blocking itself happens natively inside WebKit's content filter engine.)
+/// Reports unique subresource hostnames so Rust can classify blocked hosts
+/// against all active filter lists and custom rules without injecting large
+/// domain arrays into pages. (Blocking itself runs natively inside WebKit's
+/// content filter engine, which does not expose a per-request hit callback.)
 pub const RESOURCE_WATCHER: &str = r#"
 (() => {
   if (!location.protocol.startsWith('http')) return;
@@ -71,11 +72,10 @@ pub const RESOURCE_WATCHER: &str = r#"
       let parsed;
       try { parsed = new URL(raw, location.href); } catch { return; }
       if (!parsed.protocol.startsWith('http')) return;
-      if (parsed.hostname === location.hostname) return;
-      const key = parsed.origin + parsed.pathname;
-      if (seen.has(key)) return;
-      seen.add(key);
-      fresh.push(parsed.hostname);
+      const host = parsed.hostname.toLowerCase();
+      if (!host || seen.has(host)) return;
+      seen.add(host);
+      fresh.push(host);
     });
     for (let i = 0; i < fresh.length; i += 50)
       window.webkit.messageHandlers.norva.postMessage(JSON.stringify({ a: 'blocked', hosts: fresh.slice(i, i + 50) }));

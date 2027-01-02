@@ -16,7 +16,7 @@ use webkit2gtk::*;
 use super::widgets::{class, icon_button, set_class, set_icon};
 use super::window::Window;
 use crate::db::permissions_db::PermissionPolicy;
-use crate::privacy::{FilterAction, Sensor, adblocker};
+use crate::privacy::{Sensor, adblocker};
 use crate::search::SearchEngine;
 use crate::ui::{icons, pages};
 use crate::util;
@@ -769,12 +769,16 @@ fn wire_policies(window: &Rc<Window>, tab: &Rc<Tab>) {
     tab.view.connect_create(move |view, action| {
         let window = weak.upgrade()?;
         let uri = action.clone().request().and_then(|r| r.uri()).unwrap_or_default();
-        if let Some(host) = util::host_of(&uri)
-            && adblocker::category_of(&host).is_some()
-            && !window.private
-            && matches!(window.app.adblock.evaluate_url(&uri), FilterAction::Block { .. })
+        if util::is_web_url(&uri)
+            && let Some(host) = util::host_of(&uri)
         {
-            return None;
+            let page = view.uri().and_then(|u| util::host_of(&u)).unwrap_or_default();
+            if let Some(category) = window.app.adblock.classify_for_page(&host, &page) {
+                if !window.private {
+                    let _ = window.app.db.shields.record_block(category, &host, &page);
+                }
+                return None;
+            }
         }
         Some(window.open_related_tab(view).view.clone().upcast())
     });

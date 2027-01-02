@@ -160,7 +160,8 @@ impl Window {
                 "Ad blocking and tracker protection are turned off globally in Shields."
                     .to_string()
             } else if on {
-                format!("Shields are on. {count} tracker or ad elements blocked on this page.")
+                let noun = if count == 1 { "host" } else { "hosts" };
+                format!("Shields are on. {count} unique tracker or ad {noun} blocked on this page.")
             } else {
                 "Shields are off for this site.".to_string()
             };
